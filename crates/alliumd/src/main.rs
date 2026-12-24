@@ -2,7 +2,9 @@
 #![warn(rust_2018_idioms)]
 
 mod alliumd;
+mod game_exit;
 mod osd;
+mod power_key;
 #[cfg(all(test, not(any(feature = "miyoo", feature = "simulator"))))]
 mod memory_profile_tests;
 

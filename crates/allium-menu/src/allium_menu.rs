@@ -26,6 +26,54 @@ use crate::view::ingame_menu::IngameMenu;
 pub(crate) static MENU_STATE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 
+/// Captures the framebuffer as the preview of a save state. Slot -1 is the auto state.
+pub async fn save_state_screenshot(
+    database: &Database,
+    path: &str,
+    core: &str,
+    slot: i8,
+    rumble: bool,
+) -> Result<()> {
+    let mut hasher = Sha256::new();
+    hasher.update(path);
+    hasher.update(core);
+    hasher.update(slot.to_le_bytes());
+    let hash = hasher.finalize();
+    let base32 = encode(base32::Alphabet::Crockford, &hash);
+    let file_name = format!("{}.png", base32);
+
+    std::fs::create_dir_all(&*ALLIUM_SCREENSHOTS_DIR).ok();
+
+    let screenshot_path = ALLIUM_SCREENSHOTS_DIR.join(&file_name);
+    info!("saving screenshot to {:?}", screenshot_path);
+
+    database
+        .update_screenshot_path(std::path::Path::new(path), Some(&screenshot_path))
+        .ok();
+
+    #[cfg(feature = "miyoo")]
+    tokio::process::Command::new("screenshot")
+        .arg(screenshot_path)
+        .arg(format!(
+            "--width={}",
+            common::constants::SAVE_STATE_IMAGE_WIDTH
+        ))
+        .arg("--crop")
+        .args(rumble.then_some("--rumble"))
+        .spawn()?
+        .wait()
+        .await?;
+    #[cfg(not(feature = "miyoo"))]
+    let _ = rumble;
+
+    #[cfg(feature = "simulator")]
+    std::fs::copy(
+        common::constants::ALLIUM_SD_ROOT.join("bg-640x480.png"),
+        screenshot_path,
+    )?;
+    Ok(())
+}
+
 pub struct AlliumMenu<P>
 where
     P: Platform,
@@ -314,44 +362,8 @@ impl AlliumMenu<DefaultPlatform> {
                     self.display.load(self.display.bounding_box())?;
                     self.display.flush()?;
 
-                    let mut hasher = Sha256::new();
-                    hasher.update(&path);
-                    hasher.update(&core);
-                    hasher.update(slot.to_le_bytes());
-                    let hash = hasher.finalize();
-                    let base32 = encode(base32::Alphabet::Crockford, &hash);
-                    let file_name = format!("{}.png", base32);
-
-                    std::fs::create_dir_all(&*ALLIUM_SCREENSHOTS_DIR).ok();
-
-                    let screenshot_path = ALLIUM_SCREENSHOTS_DIR.join(&file_name);
-                    info!("saving screenshot to {:?}", screenshot_path);
-
-                    {
-                        let database = self.res.get::<Database>();
-                        let game_path = std::path::Path::new(&path);
-                        database
-                            .update_screenshot_path(game_path, Some(&screenshot_path))
-                            .ok();
-                    }
-
-                    #[cfg(feature = "miyoo")]
-                    tokio::process::Command::new("screenshot")
-                        .arg(screenshot_path)
-                        .arg(format!(
-                            "--width={}",
-                            common::constants::SAVE_STATE_IMAGE_WIDTH
-                        ))
-                        .arg("--crop")
-                        .spawn()?
-                        .wait()
+                    save_state_screenshot(&self.res.get::<Database>(), &path, &core, slot, false)
                         .await?;
-
-                    #[cfg(feature = "simulator")]
-                    std::fs::copy(
-                        common::constants::ALLIUM_SD_ROOT.join("bg-640x480.png"),
-                        screenshot_path,
-                    )?;
                 }
             }
             Command::RetroArchCommand(command) => {

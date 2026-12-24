@@ -31,7 +31,9 @@ use common::database::Database;
 use common::game_info::GameInfo;
 use common::platform::{DefaultPlatform, Key, KeyEvent, Platform};
 
+use crate::game_exit::{ExitRequests, ExitStep, MenuGesture};
 use crate::osd::{Osd, OsdKind};
+use crate::power_key::{PowerKey, PowerKeyAction, wait_for_wake};
 
 #[cfg(unix)]
 use {
@@ -299,11 +301,13 @@ pub struct AlliumD<P: Platform> {
     menu_available: bool,
     theme_runtime: Option<ThemeRuntime>,
     keys: EnumMap<Key, bool>,
-    is_menu_pressed_alone: bool,
+    menu_gesture: MenuGesture,
+    exit_requests: ExitRequests,
     is_terminating: bool,
     state: AlliumDState,
     locale: Locale,
     power_settings: PowerSettings,
+    power_key: PowerKey,
     osd: Osd<P>,
 }
 
@@ -491,11 +495,13 @@ impl AlliumD<DefaultPlatform> {
             menu_available: true,
             theme_runtime,
             keys,
-            is_menu_pressed_alone: false,
+            menu_gesture: MenuGesture::default(),
+            exit_requests: ExitRequests::default(),
             is_terminating: false,
             state,
             locale,
             power_settings,
+            power_key: PowerKey::default(),
             osd: Osd::new(styles),
         })
     }
@@ -555,9 +561,22 @@ impl AlliumD<DefaultPlatform> {
                         }
                         idle_since = Instant::now();
                     }
+                    _ = sleep_until_wake(self.menu_gesture.exit_at().map(Into::into)) => {
+                        // After a stall the release may still be queued behind this timer.
+                        while let Ok(key_event) = tokio::time::timeout(
+                            std::time::Duration::from_millis(10),
+                            self.platform.poll(),
+                        ).await {
+                            self.handle_key_event(key_event).await?;
+                        }
+                        if self.menu_gesture.take_hold(Instant::now()) {
+                            self.request_game_exit().await;
+                        }
+                        idle_since = Instant::now();
+                    }
                     completion = self.menu.done_rx.recv(), if self.menu_available => {
                         idle_since = Instant::now();
-                        self.is_menu_pressed_alone = false;
+                        self.menu_gesture.cancel();
                         match completion {
                             Some(()) => {
                                 info!("menu finished, resuming game");
@@ -590,6 +609,8 @@ impl AlliumD<DefaultPlatform> {
                         #[cfg(feature = "miyoo")]
                         restore_launcher_boost();
                         idle_since = Instant::now();
+                        self.menu_gesture.cancel();
+                        self.exit_requests = ExitRequests::default();
                         if !self.is_terminating {
                             info!("main process terminated, recording play time");
                             self.update_play_time()?;
@@ -665,16 +686,22 @@ impl AlliumD<DefaultPlatform> {
         // Handle menu key
         match key_event {
             KeyEvent::Pressed(Key::Menu) => {
-                self.is_menu_pressed_alone = menu_press_is_unmodified(&self.keys);
-                if self.is_menu_pressed_alone && self.menu_available && !self.menu_open {
+                self.menu_gesture = MenuGesture::press(
+                    menu_press_is_unmodified(&self.keys),
+                    self.can_exit_game(),
+                    Instant::now(),
+                );
+                if self.menu_gesture.is_tap() && self.menu_available && !self.menu_open {
                     let _ = self.menu.tx.send(MenuRequest::Prewarm);
                 }
             }
             KeyEvent::Pressed(_) => {
-                self.is_menu_pressed_alone = false;
+                self.menu_gesture.cancel();
             }
             KeyEvent::Released(_) | KeyEvent::Autorepeat(_) => {}
         }
+
+        let power_action = self.power_key.update(key_event, Instant::now());
 
         // Update self.keys
         match key_event {
@@ -732,11 +759,11 @@ impl AlliumD<DefaultPlatform> {
                 KeyEvent::Pressed(Key::VolUp) | KeyEvent::Autorepeat(Key::VolUp) => {
                     self.add_volume(1).await?
                 }
-                KeyEvent::Autorepeat(Key::Power) if !self.keys[Key::Menu] => {
+                KeyEvent::Autorepeat(Key::Power) if power_action == Some(PowerKeyAction::Hold) => {
                     #[cfg(unix)]
                     self.handle_quit().await?;
                 }
-                KeyEvent::Released(Key::Power) if !self.keys[Key::Menu] => {
+                KeyEvent::Released(Key::Power) if power_action == Some(PowerKeyAction::Click) => {
                     #[cfg(unix)]
                     match self.power_settings.power_button_action {
                         PowerButtonAction::Suspend => self.handle_suspend().await?,
@@ -753,11 +780,12 @@ impl AlliumD<DefaultPlatform> {
                         PowerButtonAction::Nothing => {}
                     }
                 }
-                KeyEvent::Released(Key::Menu) if self.is_menu_pressed_alone => {
+                KeyEvent::Released(Key::Menu) if self.menu_gesture.is_tap() => {
                     let open_trace = release_trace.expect("MENU release trace");
                     let _release = open_trace.phase("release");
                     if self.menu_available
                         && !self.menu_open
+                        && !self.exit_requests.pending(Instant::now())
                         && self.is_ingame()
                         && self
                             .keys
@@ -770,9 +798,11 @@ impl AlliumD<DefaultPlatform> {
                         && game_info.has_menu
                     {
                         let get_info_phase = open_trace.phase("get_info");
+                        // Refused while the game is still loading or already closing.
                         let info = RetroArchCommand::GetInfo
                             .send_recv()
-                            .await?
+                            .await
+                            .unwrap_or_default()
                             .map(parse_retroarch_info);
 
                         drop(get_info_phase);
@@ -829,7 +859,7 @@ impl AlliumD<DefaultPlatform> {
                             }
                         }
                     }
-                    self.is_menu_pressed_alone = false;
+                    self.menu_gesture.cancel();
                 }
                 _ => {}
             }
@@ -898,24 +928,16 @@ impl AlliumD<DefaultPlatform> {
         let ctx = self.platform.suspend()?;
         signal(&self.main, Signal::SIGSTOP)?;
 
-        loop {
-            tokio::select! {
-                key_event = self.platform.poll()=> {
-                    if matches!(key_event, KeyEvent::Released(Key::Power)) || matches!(key_event, KeyEvent::Released(Key::LidClose)) {
-                        self.keys[Key::Power] = false;
-                        self.keys[Key::LidClose] = false;
-                        break;
-                    }
-                }
-                _ = tokio::time::sleep(IDLE_TIMEOUT) => {
-                    info!("idle timeout, shutting down");
-                    signal(&self.main, Signal::SIGCONT)?;
-                    self.platform.unsuspend(ctx)?;
-                    self.handle_quit().await?;
-                    return Ok(());
-                }
-            }
+        let deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
+        if !wait_for_wake(deadline, async || self.platform.poll().await).await {
+            info!("idle timeout, shutting down");
+            signal(&self.main, Signal::SIGCONT)?;
+            self.platform.unsuspend(ctx)?;
+            self.handle_quit().await?;
+            return Ok(());
         }
+        // Keys let go during sleep were not tracked.
+        self.keys = EnumMap::default();
 
         info!("waking up from suspend...");
         signal(&self.main, Signal::SIGCONT)?;
@@ -990,6 +1012,40 @@ impl AlliumD<DefaultPlatform> {
 
     fn is_ingame(&self) -> bool {
         Path::new(&*ALLIUM_GAME_INFO).exists()
+    }
+
+    fn can_exit_game(&self) -> bool {
+        !self.menu_open && !self.is_terminating && self.is_ingame()
+    }
+
+    /// Leaves the game the way the in-game menu's Quit does. The event loop then sees the game
+    /// exit and starts the launcher. Failures are logged: they must not take down the daemon.
+    async fn request_game_exit(&mut self) {
+        let Some(step) = self.exit_requests.next(Instant::now()) else {
+            info!("game exit already requested, waiting for it to save");
+            return;
+        };
+        info!("leaving game: {step:?}");
+        self.hide_osd();
+
+        let game_info = GameInfo::read().ok().flatten();
+        if step == ExitStep::Ask
+            && let Some(game_info) = game_info.filter(|game_info| game_info.has_menu)
+            && let Ok(Some(_)) = RetroArchCommand::GetInfo.send_recv().await
+        {
+            match quit_retroarch(&game_info).await {
+                Ok(()) => return,
+                Err(error) => warn!("RetroArch did not accept QUIT: {error:#}"),
+            }
+        }
+
+        #[cfg(unix)]
+        if let Some(pid) = self.main.id() {
+            crate::game_exit::signal_game(
+                pid as i32,
+                if step == ExitStep::Kill { Signal::SIGKILL } else { Signal::SIGTERM },
+            );
+        }
     }
 
     async fn add_volume(&mut self, add: i32) -> Result<()> {
@@ -1083,6 +1139,28 @@ impl AlliumD<DefaultPlatform> {
             error!("failed to hide OSD: {}", e);
         }
     }
+}
+
+async fn quit_retroarch(game_info: &GameInfo) -> Result<()> {
+    RetroArchCommand::Pause.send().await?;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The preview is optional; saving and quitting is not.
+    let preview = async {
+        allium_menu::save_state_screenshot(
+            &Database::new()?,
+            &game_info.path.canonicalize()?.to_string_lossy(),
+            &game_info.core,
+            -1,
+            true,
+        )
+        .await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), preview).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!("failed to save exit preview: {error:#}"),
+        Err(_) => warn!("exit preview timed out"),
+    }
+    RetroArchCommand::Quit.send().await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
