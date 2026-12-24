@@ -2956,14 +2956,14 @@ mod dl8_tests {
         struct Fixed;
         impl SpaceProbe for Fixed {
             fn observe(&self, _: &AnchoredFs) -> Result<Space> {
-                Ok(Space { free_bytes: 1_948_752 * 1024, allocation_unit: 4096 })
+                Ok(Space { free_bytes: 948_752 * 1024, allocation_unit: 4096 })
             }
         }
         assert_eq!(cache.check_reserve(&Fixed).unwrap_err().to_string(),
-            "Not enough free space: needs 2.1 GB, 1.9 GB free");
-        let error = admit_transfer(Space { free_bytes: 1_948_752 * 1024, allocation_unit: 4096 }, 1024).unwrap_err();
-        assert_eq!(error.to_string(), "Not enough free space: needs 2.1 GB, 1.9 GB free");
-        cache.test_space(1_948_752 * 1024, 4096);
+            "Not enough free space: needs 1.0 GB, 926.5 MB free");
+        let error = admit_transfer(Space { free_bytes: 948_752 * 1024, allocation_unit: 4096 }, 1024).unwrap_err();
+        assert_eq!(error.to_string(), "Not enough free space: needs 1.0 GB, 926.5 MB free");
+        cache.test_space(948_752 * 1024, 4096);
         assert_eq!(cache.fs.admit_write(0).unwrap_err().to_string(), error.to_string());
         cache.test_space(0, 4096);
         let denied = cache.fs.admit_state_write(0).unwrap_err();
@@ -2984,7 +2984,7 @@ mod dl8_tests {
                 })
             }
         }
-        let floor = 2_162_688 * 1024;
+        let floor = 1_064_960 * 1024;
         for free in [floor - 1, floor, floor + METADATA_MARGIN - 1] {
             assert!(cache.check_reserve(&Fixed(free)).is_err());
         }
@@ -3032,7 +3032,7 @@ mod dl8_tests {
         let f = Fixture::new("writers", false);
         let cache = f.cache();
         let fs = &cache.fs;
-        let floor = 2_162_688 * 1024;
+        let floor = 1_064_960 * 1024;
         let cost = METADATA_MARGIN + 4096;
         for free in [floor - 1, floor, floor + cost - 1] {
             fs.test_space(free, 4096);
@@ -3345,6 +3345,6 @@ mod dl8_tests {
     }
     #[test]
     fn dl8_floor_is_real() {
-        assert_eq!(RESERVE_BYTES, 2_162_688 * 1024);
+        assert_eq!(RESERVE_BYTES, 1_064_960 * 1024);
     }
 }

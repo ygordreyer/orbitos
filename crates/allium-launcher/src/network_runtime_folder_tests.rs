@@ -66,7 +66,7 @@ fn collapsed_installed_network_folder_launches_local_content_and_keeps_history_i
     with((), |r| {
         r.config.stay_awake = Some(awake.clone());
         let cache = Cache::new(r.config.clone()).unwrap();
-        cache.test_space(1_900 * 1024 * 1024, 4096);
+        cache.test_space(1_056_768 * 1024, 4096);
         *cache.verification_hook.lock().unwrap() = Some(Box::new(move || {
             assert_ne!(std::thread::current().id(), ui_thread);
             assert!(worker_awake.exists());
@@ -247,7 +247,7 @@ fn collapsed_cloud_network_folder_below_download_reserve_refuses_data_writes() {
     std::fs::remove_file(state.join("installed").join(format!("{}.json", f.game.id))).unwrap();
     initialize(f.root.clone()).unwrap();
     settle();
-    with((), |r| Cache::new(r.config.clone()).unwrap().test_space(1_900 * 1024 * 1024, 4096));
+    with((), |r| Cache::new(r.config.clone()).unwrap().test_space(1_056_768 * 1024, 4096));
     let game = Game::new(f.root.join(&f.game.cache_path));
     assert!(begin(&game, false).unwrap());
     settle();
@@ -256,7 +256,7 @@ fn collapsed_cloud_network_folder_below_download_reserve_refuses_data_writes() {
     with((), |r| {
         assert!(r.permit.is_none());
         let Some(Modal::Error(error)) = &r.modal else { panic!("download reserve error"); };
-        assert_eq!(error, "Not enough free space: needs 2.1 GB, 1.9 GB free");
+        assert_eq!(error, "Not enough free space: needs 1.0 GB, 1.0 GB free");
     });
     assert!(!state.join("jobs").exists());
     assert!(!game.path.exists());
@@ -444,7 +444,7 @@ fn fix18_old_recents_cue_and_library_folder_verify_legacy_install_below_reserve(
                 r.path_index = if indexed { catalog_path_index(&r.catalog, &r.config.root) } else { None };
                 assert_eq!(r.descriptor(&cue).unwrap().id, r.descriptor(&folder).unwrap().id);
                 let cache = Cache::new(r.config.clone()).unwrap();
-                cache.test_space(1_948_752 * 1024, 4096);
+                cache.test_space(1_056_768 * 1024, 4096);
                 *cache.verification_hook.lock().unwrap() = Some(Box::new(move || {
                     assert!(!state.join("jobs").exists());
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -1405,7 +1405,7 @@ where
                     }
                     if self.orbit.is_some() {
                         match crate::entry::library::discover_discs(&game.path, &self.res.get::<ConsoleMapper>()) {
-                            Ok(Some(playlist)) if playlist.discs.len() > 1 => {
+                            Ok(Some(playlist)) if playlist.discs.len() > 1 && !crate::discs::has_resume_state(&playlist) => {
                                 self.disc_picker = Some(DiscPicker::new(playlist));
                                 self.orbit.as_mut().unwrap().redraw();
                                 return Ok(());

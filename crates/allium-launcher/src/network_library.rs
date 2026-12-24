@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-pub const RESERVE_BYTES: u64 = 2_162_688 * 1024;
+pub const RESERVE_BYTES: u64 = 1_064_960 * 1024;
 pub const STATE_FLOOR_BYTES: u64 = 1_048_576 * 1024;
 pub const METADATA_MARGIN: u64 = 64 * 1024;
 #[derive(Clone, Debug, Deserialize, Serialize)]
