@@ -447,6 +447,11 @@ fn power() -> Result<(i32, bool)> {
 
 fn check_card(size: u64) -> Result<()> {
     let (percent, charging) = power()?;
+    let work = UPDATE_FILE_PATH.parent().unwrap();
+    anyhow::ensure!(!work.is_symlink(), "Invalid update directory");
+    if UPDATE_FILE_PATH.exists() {
+        fs::remove_file(&*UPDATE_FILE_PATH)?;
+    }
     let output = Command::new("df")
         .arg("-Pk")
         .arg(&*ALLIUM_SD_ROOT)
@@ -458,12 +463,7 @@ fn check_card(size: u64) -> Result<()> {
         .and_then(|s| s.parse::<u64>().ok())
         .context("Cannot read card space")?;
     preflight(percent, charging, size, free.saturating_mul(1024))?;
-    let work = UPDATE_FILE_PATH.parent().unwrap();
-    anyhow::ensure!(!work.is_symlink(), "Invalid update directory");
     fs::create_dir_all(work)?;
-    if UPDATE_FILE_PATH.exists() {
-        fs::remove_file(&*UPDATE_FILE_PATH)?;
-    }
     Ok(())
 }
 
@@ -509,7 +509,10 @@ pub async fn install(offer: Offer, tx: &UnboundedSender<Event>) -> Result<()> {
     #[cfg(feature = "miyoo")]
     let awake = ExclusiveFile::stay_awake("/tmp/stay_awake".as_ref(), &ALLIUM_SD_ROOT)?;
     let size = offer.asset.size;
-    tokio::task::spawn_blocking(move || check_card(size)).await??;
+    tokio::task::spawn_blocking(move || {
+        confirm_before_exec()?;
+        check_card(size)
+    }).await??;
     let result = download_update_with_progress(&offer.asset, tx).await;
     if result.is_ok() {
         let _ = tx.send(Event::Installing);
@@ -529,6 +532,7 @@ pub async fn go_back(name: String) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         #[cfg(feature = "miyoo")]
         let _awake = ExclusiveFile::stay_awake("/tmp/stay_awake".as_ref(), &ALLIUM_SD_ROOT)?;
+        confirm_before_exec()?;
         change(None, &name, "")
     })
     .await??;
@@ -538,10 +542,9 @@ pub async fn go_back(name: String) -> Result<()> {
 #[cfg(any(feature = "miyoo", test))]
 const CONFIRM_SECONDS: u64 = 30;
 
-#[cfg(any(feature = "miyoo", test))]
-fn confirm_pending(base: &std::path::Path, cmd: &mut Command) {
+fn confirm_pending(base: &std::path::Path, cmd: &mut Command) -> Result<()> {
     let Ok(entries) = fs::read_dir(base) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
         let journal = entry.path().join("journal");
@@ -549,18 +552,20 @@ fn confirm_pending(base: &std::path::Path, cmd: &mut Command) {
             && !journal.join("confirmed").is_dir()
             && !journal.join("restoring").is_dir()
         {
-            match cmd.arg("confirm").status() {
-                Ok(status) if status.success() => {}
-                result => warn!("Update confirmation failed: {result:?}"),
+            let result = cmd.arg("confirm").output().context("Cannot start update confirmation")?;
+            if !result.status.success() {
+                let err = String::from_utf8_lossy(&result.stderr);
+                anyhow::bail!("{}", err.lines().last().unwrap_or("Update confirmation failed"));
             }
             break;
         }
     }
+    Ok(())
 }
 
-#[cfg(feature = "miyoo")]
-pub fn confirm_before_exec() {
-    confirm_pending(UPDATE_FILE_PATH.parent().unwrap(), &mut installer());
+pub fn confirm_before_exec() -> Result<()> {
+    confirm_pending(UPDATE_FILE_PATH.parent().unwrap(), &mut installer())
+        .inspect_err(|error| warn!("Update confirmation failed: {error:#}"))
 }
 
 #[cfg(feature = "miyoo")]
@@ -845,6 +850,52 @@ mod offline_tests {
     use super::*;
 
     #[test]
+    fn update_entry_points_on_temporary_card() {
+        if std::env::var_os("OTA_TEST_CARD").is_none() {
+            let root = std::env::temp_dir().join(format!("ota-entry-{}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            let result = Command::new(std::env::current_exe().unwrap())
+                .arg("update_entry_points_on_temporary_card")
+                .env("ALLIUM_SD_ROOT", &root)
+                .env("OTA_TEST_CARD", &root)
+                .env("PATH", root.join("tools"))
+                .status().unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(result.success());
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(std::env::var_os("OTA_TEST_CARD").unwrap());
+        assert_eq!(*ALLIUM_SD_ROOT, root);
+        let df = root.join("tools/df");
+        fs::create_dir_all(df.parent().unwrap()).unwrap();
+        fs::write(&df, "#!/bin/sh\n[ -e \"$ALLIUM_SD_ROOT/.orbitos-update/download.zip\" ] && exit 1\necho card 200000 0 200000\n").unwrap();
+        fs::set_permissions(&df, fs::Permissions::from_mode(0o755)).unwrap();
+        let base = UPDATE_FILE_PATH.parent().unwrap();
+        fs::create_dir_all(base).unwrap();
+        fs::write(&*UPDATE_FILE_PATH, "partial").unwrap();
+        let space = check_card(1024);
+        let script = root.join(".allium/scripts/orbitos-update.sh");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(script, "echo \"$1\" >> \"$ROOT/calls\"\nexit 1\n").unwrap();
+        fs::create_dir_all(base.join("demo/journal/tried")).unwrap();
+        let offer = Offer {
+            name: "OS".into(), installed: "1".into(), version: "2".into(), current: false,
+            notes: String::new(), emulator: None,
+            asset: GitHubAsset { name: String::new(), browser_download_url: String::new(), digest: None, size: 1 },
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let install_error = runtime.block_on(install(offer, &tx)).unwrap_err();
+        let back_error = runtime.block_on(go_back("orbitos".into())).unwrap_err();
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "confirm\nconfirm\n");
+        for error in [install_error, back_error] {
+            assert!(error.to_string().contains("confirmation failed"), "{error}");
+        }
+        assert!(space.is_ok(), "{space:?}");
+    }
+
+    #[test]
     fn confirm_only_tried_updates_before_exec() {
         assert_eq!(CONFIRM_SECONDS, 30);
         let base = std::env::temp_dir().join(format!("ota-confirm-{}", std::process::id()));
@@ -853,12 +904,12 @@ mod offline_tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo confirmed >> calls; exit 1"])
             .current_dir(&base);
-        confirm_pending(&base, &mut cmd);
+        confirm_pending(&base, &mut cmd).unwrap();
         assert!(!base.join("calls").exists());
         fs::create_dir(journal.join("tried")).unwrap();
-        confirm_pending(&base, &mut cmd);
+        confirm_pending(&base, &mut cmd).unwrap_err();
         fs::create_dir(journal.join("confirmed")).unwrap();
-        confirm_pending(&base, &mut cmd);
+        confirm_pending(&base, &mut cmd).unwrap();
         assert_eq!(fs::read_to_string(base.join("calls")).unwrap(), "confirmed\n");
         fs::remove_dir_all(base).unwrap();
     }

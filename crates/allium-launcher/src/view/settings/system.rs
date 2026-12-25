@@ -120,6 +120,48 @@ impl SystemUpdate {
         page
     }
 
+    fn note_rows(&self, notes: &str) -> Vec<Row> {
+        use common::theme::pack::{Binding, ScreenId};
+        use common::theme::render::{ink_text_layout, wrap};
+
+        let mut rows = Vec::new();
+        let lines = notes.lines().map(|line| {
+            line.trim().trim_start_matches(['#', '*', '-']).trim_start()
+        }).filter(|line| !line.is_empty());
+        let (style, width) = if let Some(theme) = crate::theme_adapter::snapshot(self.list.resources()) {
+            let pack = theme.pack();
+            let row = pack.screens[&ScreenId::SettingsPage].components.iter()
+                .find(|c| c.binding == Some(Binding::SettingsRows)).unwrap();
+            if let Some(alignment) = &pack.alignment {
+                let width = row.rect.2 - 2 * row.padding.unwrap_or(0).max(alignment.row_inset);
+                let normal = ink_text_layout(&theme, row, false);
+                let focused = ink_text_layout(&theme, row, true);
+                for mut line in lines {
+                    while !line.is_empty() {
+                        let end = normal.guide_line_len(line, width).min(focused.guide_line_len(line, width));
+                        rows.push(Row::info(line[..end].trim_end(), ""));
+                        line = line[end..].trim_start();
+                    }
+                }
+                return rows;
+            }
+            let width = row.rect.2 - 2 * row.padding.unwrap_or(6);
+            (theme.text_style(row.role.unwrap(), common::display::color::Color::new(0, 0, 0)), width)
+        } else {
+            let styles = self.list.resources().get::<Stylesheet>();
+            let style = common::display::font::FontTextStyleBuilder::new(styles.ui.ui_font.font())
+                .font_fallback(styles.cjk_font.font()).font_size(styles.ui.ui_font.size).build();
+            let width = (self.rect.w - 2 * (styles.ui.margin_x + styles.ui.padding_x) as u32) * 2 / 3;
+            (style, width)
+        };
+        for line in lines {
+            for text in wrap(&style, line, width, usize::MAX) {
+                rows.push(Row::info(text.trim(), ""));
+            }
+        }
+        rows
+    }
+
     fn refresh(&mut self, selected: usize) {
         let mut rows = vec![];
         if let Some(action) = self.confirmation.as_ref() {
@@ -141,15 +183,7 @@ impl SystemUpdate {
                             rows.push(Row::info("In-game saves", "Kept"));
                         }
                     }
-                    for line in offer
-                        .notes
-                        .split_whitespace()
-                        .take(24)
-                        .collect::<Vec<_>>()
-                        .chunks(5)
-                    {
-                        rows.push(Row::info(line.join(" "), ""));
-                    }
+                    rows.extend(self.note_rows(&offer.notes));
                     if let Some(core) = &offer.emulator {
                         rows.push(Row::info("License", &core.license));
                         rows.push(Row::info("Source", &core.source_url));
@@ -552,6 +586,54 @@ mod tests {
         assert_eq!(page.list.right(1).theme_value(), "1.0 MB");
         assert_eq!(page.list.left(2), "Faster boot");
         let mut offer = page.catalog.os.clone().unwrap();
+        use common::theme::{ThemeHandle, FontBank, pack::{Binding, ScreenId}, runtime::ThemeSnapshot};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let fonts = FontBank::bind(&root.join("static/.allium/fonts")).unwrap();
+        let compact = ThemeHandle::prepare(
+            ThemeSnapshot::load(&root.join("themes/compact-plus")).unwrap(), &fonts, 1,
+        ).unwrap();
+        let component = compact.pack().screens[&ScreenId::SettingsPage].components.iter()
+            .find(|c| c.binding == Some(Binding::SettingsRows)).unwrap();
+        let width = component.rect.2 - 2 * component.padding.unwrap().max(compact.pack().alignment.as_ref().unwrap().row_inset);
+        for theme in [None, Some(compact.clone())] {
+            page.list.resources().insert(theme.clone());
+            for count in [24, 25, 200] {
+                let words: Vec<_> = (0..count).map(|i| format!("word{i}")).collect();
+                offer.notes = format!("## Café\n* 🚀\n- {}\n{}", words.join(" "), "É".repeat(300));
+                page.confirmation = Some(Action::Install(offer.clone()));
+                page.refresh(0);
+                let last = page.rows.len() - 1;
+                assert_eq!(page.rows[last].title, "Install and restart");
+                let notes = &page.rows[2..last];
+                assert_eq!(notes[0].title, "Café");
+                assert_eq!(notes[1].title, "🚀");
+                let text: String = notes[2..].iter().map(|r| r.title.replace(' ', "")).collect();
+                assert_eq!(text, words.concat() + &"É".repeat(300));
+                for row in notes {
+                    if let Some(handle) = &theme {
+                        for focused in [false, true] {
+                            let layout = common::theme::render::ink_text_layout(handle, component, focused);
+                            assert_eq!(layout.guide_line_len(&row.title, width), row.title.len());
+                        }
+                    } else {
+                        let styles = page.list.resources().get::<Stylesheet>();
+                        let style = common::display::font::FontTextStyleBuilder::new(styles.ui.ui_font.font())
+                            .font_fallback(styles.cjk_font.font()).font_size(styles.ui.ui_font.size).build();
+                        let available = (640 - 2 * (styles.ui.margin_x + styles.ui.padding_x) as u32) * 2 / 3;
+                        assert!(style.measure(&row.title).w <= available);
+                    }
+                }
+                for _ in 0..last {
+                    page.handle_key_event(KeyEvent::Pressed(Key::Down), tx.clone(), &mut bubble).await.unwrap();
+                }
+                assert_eq!(page.list.selected(), last);
+                page.handle_key_event(KeyEvent::Pressed(Key::B), tx.clone(), &mut bubble).await.unwrap();
+                page.receive(Event::Error("Retry".into()));
+                assert_eq!(page.list.left(2), "Check for updates");
+                assert_eq!(page.list.right(2).theme_value(), "Failed");
+            }
+        }
+        page.list.resources().insert(None::<ThemeHandle>);
         let mut core: ota::Emulator = serde_json::from_str(
             r#"{
             "core":"demo","name":"Demo","version":"2","sha256":"","asset":"demo.zip",

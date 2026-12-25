@@ -385,6 +385,8 @@ impl AlliumLauncher<DefaultPlatform> {
                 }
                 _ = sigterm.recv() => {
                     crate::network_runtime::trace_wake("signal");
+                    #[cfg(any(feature = "miyoo", test))]
+                    let _ = tokio::task::spawn_blocking(crate::ota::confirm_before_exec).await;
                     self.handle_command(Command::Exit).await?;
                 }
                 cmd = rx.recv() => {
@@ -755,7 +757,7 @@ impl AlliumLauncher<DefaultPlatform> {
                 #[cfg(feature = "miyoo")]
                 let exec_error = {
                     use std::os::unix::process::CommandExt;
-                    crate::ota::confirm_before_exec();
+                    let _ = crate::ota::confirm_before_exec();
                     common::platform::cpu_tuning::set(common::platform::cpu_tuning::Workload::Game);
                     common::perf_trace::lifecycle(common::perf_trace::IMMINENT_EXEC);
                     let error = cmd.exec();
@@ -1000,6 +1002,43 @@ mod orbit_proof {
     use common::constants::{ALLIUM_BASE_DIR, ALLIUM_LAUNCHER_STATE};
     use serde_json::Value;
     use std::fs;
+
+    #[tokio::test]
+    async fn terminate_confirms_before_launcher_exit() {
+        // Exit ends the whole process, so exercise the signal in a private launcher.
+        if std::env::var_os("OTA_EXIT_CHILD").is_some() {
+            let mut app = AlliumLauncher::new(DefaultPlatform::new().unwrap()).unwrap();
+            tokio::spawn(async {
+                tokio::task::yield_now().await;
+                std::process::Command::new("/bin/kill")
+                    .args(["-TERM", &std::process::id().to_string()]).status().unwrap();
+            });
+            tokio::time::timeout(Duration::from_secs(5), app.run_event_loop()).await.unwrap().unwrap();
+            panic!("launcher did not exit");
+        }
+        let card = std::env::temp_dir().join(format!("ota-exit-{}", std::process::id()));
+        let base = card.join(".allium");
+        fs::create_dir_all(card.join("Saves/CurrentProfile")).unwrap();
+        fs::create_dir_all(card.join("Roms")).unwrap();
+        fs::create_dir_all(card.join("Apps")).unwrap();
+        fs::create_dir_all(base.join("state")).unwrap();
+        fs::create_dir_all(base.join("scripts")).unwrap();
+        for dir in ["fonts", "images", "config", "locales"] {
+            std::os::unix::fs::symlink(ALLIUM_BASE_DIR.join(dir), base.join(dir)).unwrap();
+        }
+        fs::create_dir_all(card.join(".orbitos-update/demo/journal/tried")).unwrap();
+        fs::write(base.join("scripts/orbitos-update.sh"), "echo \"$1\" >> \"$ROOT/calls\"\n").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("terminate_confirms_before_launcher_exit")
+            .env("ALLIUM_SD_ROOT", &card)
+            .env("ALLIUM_BASE_DIR", &base)
+            .env("OTA_EXIT_CHILD", "1")
+            .status().unwrap();
+        let calls = fs::read_to_string(card.join("calls")).unwrap_or_default();
+        fs::remove_dir_all(card).unwrap();
+        assert!(result.success());
+        assert_eq!(calls, "confirm\n");
+    }
 
     fn state(app: &AlliumLauncher<DefaultPlatform>) -> Value {
         app.view.save().unwrap();

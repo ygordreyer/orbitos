@@ -911,7 +911,8 @@ where
     }
 
     fn root_tab_navigation_ready(&self) -> bool {
-        (crate::theme_adapter::active(&self.res) || matches!(&self.views.0, Recents::Carousel(_)))
+        (crate::theme_adapter::active(&self.res)
+            || (self.selected == 0 && matches!(&self.views.0, Recents::Carousel(_))))
             && self.search_results.is_none()
             && !self.search_view.is_active()
             && match self.selected {
@@ -1609,7 +1610,15 @@ where
             return Ok(true);
         }
 
-        if self.root_tab_navigation_ready() {
+        // L at the first Games row returns to the carousel. There is no page above it.
+        let back_to_recents = self.selected == 1
+            && matches!(event, KeyEvent::Pressed(Key::L))
+            && matches!(&self.views.0, Recents::Carousel(_))
+            && self.search_results.is_none()
+            && !self.search_view.is_active()
+            && self.views.1.root_tab_navigation_ready()
+            && self.views.1.save().selected == 0;
+        if self.root_tab_navigation_ready() || back_to_recents {
             match event {
                 KeyEvent::Pressed(Key::L) => {
                     self.prev();
@@ -2471,6 +2480,21 @@ mod recents_refresh_tests {
         app.next();
         app.prev();
         assert_eq!(load_work::take().sql, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orbit_fixture)]
+    async fn legacy_carousel_only_switches_tabs_on_recents() {
+        let (_fixture, mut app, _) = fixture(true, RecentsSort::LastPlayed);
+        assert!(!crate::theme_adapter::active(&app.res));
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        for tab in [0, 3] {
+            app.tab_change(tab);
+            app.handle_key_event(KeyEvent::Pressed(Key::R), tx.clone(), &mut VecDeque::new())
+                .await.unwrap();
+            assert_eq!(app.selected, if tab == 0 { 1 } else { 3 });
+        }
+        assert_eq!(serde_json::to_value(app.views.3.save()).unwrap()["selected"], 5);
     }
 
     fn carousel_state(app: &TestApp) -> serde_json::Value {

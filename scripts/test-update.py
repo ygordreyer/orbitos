@@ -97,6 +97,139 @@ class Update(unittest.TestCase):
         self.run_card("boot")
         self.assertEqual(contents(self.root, NEW), OLD)
 
+    def check_goback_space(self, name, needed, live):
+        slot = self.root / ".orbitos-update" / name
+        before = contents(self.root, live)
+        paths = set(self.root.rglob("*"))
+        error = self.run_card("goback", name, FREE_KB=str(needed - 1), fail=True)
+        self.assertIn("Not enough free space", error)
+        self.assertEqual(set(self.root.rglob("*")), paths)
+        self.assertEqual(contents(self.root, live), before)
+        for path in ["copy", "rollback", "restoring"]:
+            self.assertFalse((slot / "journal" / path).exists())
+        self.run_card("goback", name, FREE_KB=str(needed))
+
+    def test_goback_os_space(self):
+        populate(self.root, {BIN + "launcher": b"x" * 32768})
+        self.run_card("apply", self.archive)
+        self.run_card("boot")
+        self.run_card("confirm")
+        self.check_goback_space("orbitos", 20480 + 32, NEW)
+        self.assertEqual((self.root / BIN / "launcher").read_bytes(), b"x" * 32768)
+
+    def test_goback_emulator_space(self):
+        self.emulator()
+        populate(self.root, {CORE: b"x" * 32768, STATE: b"s" * 65536})
+        self.run_card("apply", self.archive, STATES_COMPATIBLE="0")
+        self.run_card("boot")
+        self.run_card("confirm")
+        slot = self.root / ".orbitos-update/demo"
+        saved = slot / (slot / "journal/snapshot").read_text().strip()
+        def kb(path):
+            return int(subprocess.check_output(["du", "-sk", path]).split()[0])
+        needed = 102400 + 32 + kb(saved / "Saves/CurrentProfile/states")
+        needed += sum(kb(self.root / d) for d in (slot / "journal/dirs").read_text().splitlines()
+                      if (self.root / d).is_dir())
+        self.check_goback_space("demo", needed, [SAVE, STATE, CORE])
+        self.assertEqual((self.root / STATE).read_bytes(), b"s" * 65536)
+
+    def test_goback_compatible_space(self):
+        self.emulator()
+        self.run_card("apply", self.archive)
+        self.run_card("boot")
+        self.run_card("confirm")
+        journal = self.root / ".orbitos-update/demo/journal"
+        needed = 102400 + 1
+        for directory in (journal / "dirs").read_text().splitlines():
+            needed += int(subprocess.check_output(["du", "-sk", self.root / directory]).split()[0])
+        self.check_goback_space("demo", needed, [SAVE, STATE, CORE])
+        self.assertEqual((self.root / CORE).read_bytes(), b"old core")
+
+    def test_goback_missing_snapshot(self):
+        self.emulator()
+        self.run_card("apply", self.archive, STATES_COMPATIBLE="0")
+        self.run_card("boot")
+        self.run_card("confirm")
+        slot = self.root / ".orbitos-update/demo"
+        saved = slot / (slot / "journal/snapshot").read_text().strip()
+        saved.rename(self.work / "missing")
+        paths = set(self.root.rglob("*"))
+        self.assertIn("Missing save backup", self.run_card("goback", "demo", fail=True))
+        self.assertEqual(set(self.root.rglob("*")), paths)
+        (self.work / "missing").rename(saved)
+        self.run_card("goback", "demo", FREE_KB="200000")
+
+    def test_goback_df(self):
+        self.run_card("apply", self.archive)
+        self.run_card("boot")
+        self.run_card("confirm")
+        self.env.pop("FREE_KB", None)
+        df = self.bin / "df"
+        df.write_text('#!/bin/sh\necho "card 50000 50000 0 100% $ROOT"\n')
+        df.chmod(0o755)
+        self.assertIn("Not enough free space", self.run_card("goback", "orbitos", fail=True))
+        self.run_card("goback", "orbitos", FREE_KB="20482")
+        self.assertEqual(contents(self.root, NEW), OLD)
+
+    def test_migration_loop(self):
+        hook = (REPO / "static/.tmp_update/updater").read_text()
+        start = hook.index('for script in "$ROOT"/.allium/migrations/')
+        loop = hook[start:hook.index("\ndone", start) + 5]
+        folder = self.root / ".allium/migrations/new"
+        folder.mkdir(parents=True)
+        def migrate():
+            subprocess.run([SHELL, "-ec", """
+show() { :; }
+say() { :; }
+reboot() { exit 42; }
+""" + loop], env=self.env, check=True)
+        migrate()
+        self.assertFalse((folder / ".done").exists())
+        (folder / "run.log").touch()
+        migrate()
+        self.assertFalse((folder / ".done").exists())
+        populate(self.work / "build/.allium/migrations/new",
+                 {"name.txt": b"Migration", "run.sh": b'#!/bin/sh\necho run >> "$ROOT/calls"\n'})
+        subprocess.run([PUBLISHER, "os", self.work / "build", "2.0.0", self.archive],
+                       check=True, env=self.env, stdout=subprocess.PIPE)
+        for attempt in range(2):
+            self.run_card("apply", self.archive)
+            self.run_card("boot")
+            (folder / "run.sh").chmod(0o755)  # FAT mounts scripts executable.
+            migrate()
+            self.run_card("confirm")
+            self.assertEqual((self.root / "calls").read_text(), "run\n")
+            if attempt == 0:
+                self.run_card("goback", "orbitos")
+                migrate()
+                self.assertTrue((folder / ".done").is_file())
+
+    def test_boot_reclaims_staging(self):
+        self.emulator()
+        self.run_card("apply", self.archive)
+        self.run_card("boot")
+        self.run_card("confirm")
+        base = self.root / ".orbitos-update"
+        slot = base / "demo"
+        for cut in ["extraction", "backup"]:
+            keep = set(slot.iterdir())
+            populate(base, {"download.zip": b"partial", ".unpack/manifest": b"manifest",
+                            "other/preparing/paths": b"paths", "other/new/" + CORE: b"stage"})
+            if cut == "backup":
+                populate(base / "other/preparing", {"old/" + CORE: b"backup", "copy/" + SAVE: b"copy"})
+            self.run_card("boot")
+            self.assertEqual(set(base.iterdir()), {slot, base / "other"})
+            self.assertEqual(list((base / "other").iterdir()), [])
+            self.assertEqual(set(slot.iterdir()), keep)
+            self.run_card("goback", "demo")
+            self.assertEqual((self.root / CORE).read_bytes(), b"old core")
+            required = 102400 + 3 * ((self.archive.stat().st_size + 1023) // 1024)
+            required += sum(int(subprocess.check_output(["du", "-sk", self.root / Path(p).parent]).split()[0])
+                            for p in (SAVE, STATE))
+            self.run_card("apply", self.archive, FREE_KB=str(required))
+            self.run_card("boot")
+            self.run_card("confirm")
+
     def test_power_cut_every_operation(self):
         # Interpose on every mutating utility, including journal writes. SIGKILL
         # leaves no opportunity for a shell exit handler to simulate recovery.
@@ -133,6 +266,11 @@ if [ "$(wc -l < "$COUNT")" -eq "$CUT" ]; then kill -9 "$PPID"; fi
 
         def check_os(cut, complete):
             self.assertIn(contents(self.root, NEW), [NEW] if complete else [OLD, NEW], cut)
+            base = self.root / ".orbitos-update"
+            self.assertFalse((base / ".unpack").exists(), cut)
+            self.assertFalse((base / "orbitos/preparing").exists(), cut)
+            if not (base / "orbitos/journal").exists():
+                self.assertFalse((base / "orbitos/new").exists(), cut)
 
         interrupt(["apply", self.archive], lambda: populate(self.root, OLD), check_os)
         self.emulator()
@@ -205,6 +343,27 @@ kill -9 "$PPID"
         populate(self.root, {CORE: b"old core", STATE: b"state", SAVE: b"save"})
         subprocess.run([PUBLISHER, "emulator", core, "2.0.0", self.archive],
                        check=True, env=self.env, stdout=subprocess.PIPE)
+
+    def test_confirm_before_second_install_and_goback(self):
+        self.run_card("apply", self.archive)
+        self.run_card("boot")
+        self.run_card("confirm")
+        self.emulator()
+        self.run_card("apply", self.archive)
+        self.run_card("boot")
+        second = self.work / "second_libretro.so"
+        second.write_bytes(b"second core")
+        subprocess.run([PUBLISHER, "emulator", second, "2.0.0", self.archive],
+                       check=True, env=self.env, stdout=subprocess.PIPE)
+        self.run_card("confirm")
+        self.run_card("apply", self.archive)
+        self.run_card("boot")
+        self.run_card("confirm")
+        self.run_card("goback", "orbitos")
+        self.run_card("boot")
+        self.assertEqual(contents(self.root, NEW), OLD)
+        self.assertEqual((self.root / CORE).read_bytes(), b"new core")
+        self.assertEqual((self.root / CORE.replace("demo_", "second_")).read_bytes(), b"second core")
 
     def test_emulator_backup_and_restore(self):
         self.emulator()

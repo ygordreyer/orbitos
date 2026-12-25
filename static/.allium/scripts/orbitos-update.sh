@@ -102,6 +102,7 @@ snapshot() {
         needed=$((needed + ${size%%[!0-9]*}))
     done < "$journal/dirs"
     [ "$free" -ge "$needed" ] || return 1
+    if [ "${2:-}" = goback ]; then rm -rf "$journal/copy" "$journal/rollback"; fi
     mkdir "$journal/copy" || return 1
     while IFS= read -r dir; do
         [ -d "$ROOT/$dir" ] || continue
@@ -166,14 +167,37 @@ states() {
 }
 
 rollback() {
-    if [ "$kind" = emulator ]; then
-        rm -rf "$journal/copy" "$journal/rollback"
+    reserve=20480
+    if [ "$kind" = emulator ]; then reserve=102400; fi
+    if [ "$kind" = emulator ] || [ "$1" = goback ]; then
         free=${FREE_KB:-$(df -Pk "$ROOT" | awk 'END {print $4}')}
-        if snapshot 102400; then
+    fi
+    if [ "$1" = goback ]; then
+        largest=0
+        while IFS="$tab" read -r hash path; do
+            [ -f "$slot/old/$path" ] || continue
+            bytes=$(wc -c < "$slot/old/$path")
+            if [ "$bytes" -gt "$largest" ]; then largest=$bytes; fi
+        done < "$journal/paths"
+        reserve=$((reserve + (largest + 1023) / 1024))
+        if [ "$kind" = emulator ]; then
+            saved=$slot/$(cat "$journal/snapshot")
+            [ -d "$saved" ] || die "Missing save backup"
+            tree=$saved/Saves/CurrentProfile/states
+            if [ -d "$journal/incompatible" ] && [ -d "$tree" ]; then
+                size=$(du -sk "$tree")
+                reserve=$((reserve + ${size%%[!0-9]*}))
+            fi
+        fi
+        [ "$free" -ge "$reserve" ] || die "Not enough free space"
+    fi
+    if [ "$kind" = emulator ]; then
+        if [ "$1" = boot ]; then rm -rf "$journal/copy" "$journal/rollback"; fi
+        if snapshot "$reserve" "$1"; then
             printf '%s\n' "${snapshot##*/}" | tee "$journal/rollback" >/dev/null
         else
+            [ "$1" = boot ] || die "Not enough free space for save backup"
             rm -rf "$journal/copy"
-            [ "$1" = boot ] || die "Not enough space for save backup"
         fi
     fi
     sync
@@ -344,9 +368,14 @@ case "$1" in
     apply) apply "$2" ;;
     boot|confirm|goback)
         if [ "$1" = boot ]; then
-            for partial in "$base"/*/preparing; do
-                [ -d "$partial/copy" ] && [ ! -L "$partial" ] && [ ! -L "${partial%/*}" ] || continue
-                rm -rf "$partial/copy"
+            [ -L "$base/download.zip" ] || rm -f "$base/download.zip"
+            [ -L "$base/.unpack" ] || rm -rf "$base/.unpack"
+            for slot in "$base"/*; do
+                [ -d "$slot" ] && [ ! -L "$slot" ] || continue
+                [ -L "$slot/preparing" ] || rm -rf "$slot/preparing"
+                if [ ! -e "$slot/journal" ] && [ ! -L "$slot/new" ]; then
+                    rm -rf "$slot/new"
+                fi
             done
         fi
         for journal in "$base"/*/journal; do

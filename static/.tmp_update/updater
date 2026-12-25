@@ -63,6 +63,7 @@ fi
 
 # run migration scripts that haven't been run yet
 for script in "$ROOT"/.allium/migrations/*; do
+    [ -f "$script/run.sh" ] || continue
     if [ ! -f "$script/.done" ]; then
         show -c
         say "$(cat "$script"/name.txt)"
