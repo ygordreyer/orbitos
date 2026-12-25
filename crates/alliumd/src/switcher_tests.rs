@@ -97,8 +97,12 @@ impl Game {
     }
 }
 
+// The command port and the game info file are shared by the whole process.
+static PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(start_paused = true)]
 async fn muted_volume_and_brightness_survive_restart_without_quit() {
+    let _port = PORT.lock().await;
     let path = std::env::temp_dir().join(format!("controls-{}.json", std::process::id()));
     let mut game = Game::new();
     game.daemon.state.volume = 1;
@@ -133,9 +137,9 @@ fn only_a_switcher_exit_starts_the_launcher_on_the_switcher() {
     assert!(!ExitRequests::default().to_switcher);
 }
 
-// One test: the command port and the game info file are shared by the whole process.
 #[tokio::test(flavor = "current_thread")]
 async fn menu_chords_in_a_running_game() {
+    let _port = PORT.lock().await;
     tokio::task::LocalSet::new()
         .run_until(async {
             let retroarch = FakeRetroArch::start(true).await;
