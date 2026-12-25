@@ -151,13 +151,21 @@ impl AlliumLauncher<DefaultPlatform> {
         })
     }
 
+    pub fn open_switcher(&mut self) -> Result<()> {
+        self.view.open_switcher()
+    }
+
     pub async fn run_event_loop(&mut self) -> Result<()> {
         let _trace_flush = common::perf_trace::FlushPendingOnDrop;
         #[cfg(unix)]
         let mut osd_socket = crate::osd::bind().map_err(|error|
             warn!("Launcher OSD socket unavailable: {error}")).ok();
         {
-            let styles = self.res.get::<Stylesheet>().display_style();
+            // Views without a themed screen draw theme colors over this saved background.
+            let styles = crate::theme_adapter::drawing_style(
+                &self.res.get::<Stylesheet>(),
+                crate::theme_adapter::snapshot(&self.res).as_ref(),
+            );
 
             if let Some(wallpaper) = styles.wallpaper.as_deref() {
                 let path = resolve_wallpaper_path(wallpaper);
@@ -779,7 +787,10 @@ impl AlliumLauncher<DefaultPlatform> {
                 crate::view::details::invalidate_metadata();
                 debug!("reloading stylesheet");
 
-                let display_styles = styles.display_style();
+                let display_styles = crate::theme_adapter::drawing_style(
+                    &styles,
+                    crate::theme_adapter::snapshot(&self.res).as_ref(),
+                );
                 if let Some(wallpaper) = display_styles.wallpaper.as_deref() {
                     let path = resolve_wallpaper_path(wallpaper);
                     if let Err(e) = set_wallpaper(&mut self.display, &path) {
@@ -1074,6 +1085,41 @@ mod orbit_proof {
         app.view.set_should_draw();
         render_theme(app);
     }
+    #[tokio::test]
+    #[serial_test::serial(orbit_fixture)]
+    async fn switcher_draws_on_the_theme_background() {
+        let id = "switcher-test";
+        let theme = common::constants::ALLIUM_SD_ROOT.join("Themes").join(id);
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/orbit-hero");
+        fs::create_dir_all(theme.join("assets")).unwrap();
+        let manifest = fs::read_to_string(source.join("theme.json")).unwrap();
+        fs::write(theme.join("theme.json"), manifest.replace("\"orbit-hero\"", &format!("\"{id}\""))).unwrap();
+        for asset in fs::read_dir(source.join("assets")).unwrap() {
+            let asset = asset.unwrap();
+            fs::copy(asset.path(), theme.join("assets").join(asset.file_name())).unwrap();
+        }
+        let app = AlliumLauncher::new(DefaultPlatform::new().unwrap()).unwrap();
+        crate::theme_adapter::choose(&app.res, Some(id)).unwrap();
+        drop(app);
+
+        let mut app = AlliumLauncher::new(DefaultPlatform::new().unwrap()).unwrap();
+        let background = crate::theme_adapter::drawing_style(
+            &app.res.get::<Stylesheet>(),
+            Some(&crate::theme_adapter::snapshot(&app.res).unwrap()),
+        )
+        .ui
+        .background_color;
+        assert_ne!(background, app.res.get::<Stylesheet>().ui.background_color);
+        app.display.record_presentations();
+        app.open_switcher().unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(500), app.run_event_loop()).await.ok();
+        let frames = app.display.take_presented_frames();
+        let pixel = frames.last().unwrap().pixel(2, 240).unwrap();
+        crate::theme_adapter::choose(&app.res, None).unwrap();
+        fs::remove_dir_all(theme).unwrap();
+        assert_eq!(common::display::color::Color::from(pixel), background);
+    }
+
     #[tokio::test]
     #[serial_test::serial(orbit_fixture)]
     async fn themed_root_shoulders_do_not_depend_on_art_cache() {

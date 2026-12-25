@@ -29,7 +29,7 @@ use tokio::process::{Child, Command};
 
 use common::database::Database;
 use common::game_info::GameInfo;
-use common::platform::{DefaultPlatform, Key, KeyEvent, Platform};
+use common::platform::{BootSource, DefaultPlatform, Key, KeyEvent, Platform};
 
 use crate::game_exit::{ExitRequests, ExitStep, MenuGesture};
 use crate::osd::{Osd, OsdKind};
@@ -367,7 +367,20 @@ async fn sleep_until_wake(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-async fn spawn_main() -> Result<Child> {
+/// Replaces the characters the SD card's file system refuses in file names.
+fn card_file_name(name: &str) -> String {
+    name.replace(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c), "_")
+}
+
+#[cfg(any(feature = "miyoo", test))]
+fn launcher_command(to_switcher: bool) -> Command {
+    let mut command = Command::new(common::constants::ALLIUM_LAUNCHER.as_path());
+    command.args(to_switcher.then_some(common::constants::LAUNCHER_SWITCHER_ARG));
+    command
+}
+
+#[cfg_attr(not(feature = "miyoo"), allow(unused_variables))]
+async fn spawn_main(to_switcher: bool) -> Result<Child> {
     common::timezone::load_saved_timezone();
     #[cfg(feature = "miyoo")]
     return Ok(match GameInfo::load()? {
@@ -381,9 +394,8 @@ async fn spawn_main() -> Result<Child> {
         None => {
             debug!("no game info found, launching launcher");
             common::platform::cpu_tuning::set(common::platform::cpu_tuning::Workload::Frontend);
-            use common::constants::ALLIUM_LAUNCHER;
             common::perf_trace::lifecycle(common::perf_trace::LAUNCHER_SPAWN);
-            Command::new(ALLIUM_LAUNCHER.as_path())
+            launcher_command(to_switcher)
         }
     }
     .spawn()?);
@@ -458,7 +470,7 @@ impl AlliumD<DefaultPlatform> {
         info!("loading display settings");
         platform.set_display_settings(&mut DisplaySettings::load()?)?;
 
-        let main = spawn_main().await?;
+        let main = spawn_main(false).await?;
         let locale = Locale::new(&LocaleSettings::load()?.lang);
 
         // One load per process: font data is Arc'd, so clones share it
@@ -525,10 +537,15 @@ impl AlliumD<DefaultPlatform> {
             // If battery is charging, suspend.
             let mut battery = self.platform.battery()?;
             battery.update()?;
-            charging_startup(battery.charging(), Path::new("/tmp/stay_awake"), || {
-                self.handle_charging()
-            })
-            .await?;
+            let keep_awake = Path::new("/tmp/stay_awake");
+            match self.platform.boot_source() {
+                BootSource::Charger if !keep_awake.exists() => self.handle_charger_boot().await?,
+                BootSource::Charger | BootSource::PowerButton => {}
+                BootSource::Unknown => {
+                    charging_startup(battery.charging(), keep_awake, || self.handle_charging())
+                        .await?;
+                }
+            }
 
             let mut latest_battery = BatteryReading::from_battery(&battery);
             let mut battery_monitor = BatteryMonitor::new(battery)?;
@@ -570,7 +587,7 @@ impl AlliumD<DefaultPlatform> {
                             self.handle_key_event(key_event).await?;
                         }
                         if self.menu_gesture.take_hold(Instant::now()) {
-                            self.request_game_exit().await;
+                            self.request_game_exit(false).await;
                         }
                         idle_since = Instant::now();
                     }
@@ -610,12 +627,12 @@ impl AlliumD<DefaultPlatform> {
                         restore_launcher_boost();
                         idle_since = Instant::now();
                         self.menu_gesture.cancel();
-                        self.exit_requests = ExitRequests::default();
+                        let to_switcher = std::mem::take(&mut self.exit_requests).to_switcher;
                         if !self.is_terminating {
                             info!("main process terminated, recording play time");
                             self.update_play_time()?;
                             GameInfo::delete()?;
-                            self.main = spawn_main().await?;
+                            self.main = spawn_main(to_switcher).await?;
                         }
                     }
                     _ = sigint.recv() => self.handle_quit().await?,
@@ -731,6 +748,13 @@ impl AlliumD<DefaultPlatform> {
                 KeyEvent::Pressed(Key::Right) | KeyEvent::Autorepeat(Key::Right) => {
                     self.add_volume(1).await?;
                 }
+                // Other apps may use this chord themselves, and cannot save on request.
+                KeyEvent::Pressed(Key::Select)
+                    if self.can_exit_game()
+                        && GameInfo::read().ok().flatten().is_some_and(|game| game.has_menu) =>
+                {
+                    self.request_game_exit(true).await;
+                }
                 KeyEvent::Released(Key::Power) => {
                     let game_info = GameInfo::load()?;
                     let name = match game_info.as_ref() {
@@ -740,7 +764,7 @@ impl AlliumD<DefaultPlatform> {
                     let file_name = format!(
                         "{}-{}.png",
                         chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"),
-                        name,
+                        card_file_name(name),
                     );
                     Command::new("screenshot")
                         .arg(ALLIUM_SD_ROOT.join("Screenshots").join(file_name))
@@ -836,6 +860,8 @@ impl AlliumD<DefaultPlatform> {
                             activation.snapshot
                         });
                         self.menu_open = true;
+                        // A switch the game never answered must not redirect the menu's own Quit.
+                        self.exit_requests.to_switcher = false;
                         open_trace.event("open_dispatch", None);
                         if self
                             .menu
@@ -869,15 +895,17 @@ impl AlliumD<DefaultPlatform> {
     }
 
     #[cfg(unix)]
-    async fn handle_charging(&mut self) -> Result<()> {
-        info!("charging...");
+    async fn handle_charger_boot(&mut self) -> Result<()> {
+        info!("switched on by the charger, powering off");
+        self.show_charging().await?;
+        signal(&self.main, Signal::SIGCONT)?;
+        self.handle_quit().await
+    }
 
+    /// Freezes the main process and shows the charging message; the caller must resume it.
+    #[cfg(unix)]
+    async fn show_charging(&mut self) -> Result<()> {
         self.hide_osd();
-
-        #[cfg(feature = "miyoo")]
-        restore_launcher_boost();
-        #[cfg(feature = "miyoo")]
-        let _boost_pause = pause_launcher_boost();
         signal(&self.main, Signal::SIGSTOP)?;
 
         Command::new("say")
@@ -887,6 +915,18 @@ impl AlliumD<DefaultPlatform> {
             .await?;
 
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn handle_charging(&mut self) -> Result<()> {
+        info!("charging...");
+
+        #[cfg(feature = "miyoo")]
+        restore_launcher_boost();
+        #[cfg(feature = "miyoo")]
+        let _boost_pause = pause_launcher_boost();
+        self.show_charging().await?;
 
         Command::new("show").arg("-c").spawn()?.wait().await?;
 
@@ -1020,12 +1060,13 @@ impl AlliumD<DefaultPlatform> {
 
     /// Leaves the game the way the in-game menu's Quit does. The event loop then sees the game
     /// exit and starts the launcher. Failures are logged: they must not take down the daemon.
-    async fn request_game_exit(&mut self) {
+    async fn request_game_exit(&mut self, to_switcher: bool) {
         let Some(step) = self.exit_requests.next(Instant::now()) else {
             info!("game exit already requested, waiting for it to save");
             return;
         };
-        info!("leaving game: {step:?}");
+        info!("leaving game: {step:?}, to switcher: {to_switcher}");
+        self.exit_requests.to_switcher = to_switcher;
         self.hide_osd();
 
         let game_info = GameInfo::read().ok().flatten();
@@ -1268,6 +1309,20 @@ async fn present_osd<F, Fut>(
 #[cfg(all(test, not(any(feature = "miyoo", feature = "simulator"))))]
 #[path = "osd_regression_tests.rs"]
 mod osd_regression_tests;
+
+#[cfg(all(test, unix, not(any(feature = "miyoo", feature = "simulator"))))]
+#[path = "switcher_tests.rs"]
+mod switcher_tests;
+
+#[cfg(test)]
+mod card_file_name_tests {
+    #[test]
+    fn only_characters_the_card_refuses_are_replaced() {
+        assert_eq!(super::card_file_name("Kowai Shashin: Shinrei"), "Kowai Shashin_ Shinrei");
+        assert_eq!(super::card_file_name("a\\b/c:d*e?f\"g<h>i|j\n"), "a_b_c_d_e_f_g_h_i_j_");
+        assert_eq!(super::card_file_name("R4 - Ridge Racer (USA) & ポケモン"), "R4 - Ridge Racer (USA) & ポケモン");
+    }
+}
 
 #[cfg(test)]
 mod retroarch_osd_tests {

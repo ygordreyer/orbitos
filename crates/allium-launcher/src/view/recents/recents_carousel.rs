@@ -196,6 +196,8 @@ impl RecentsCarousel {
         self.screenshot.set_path(
             game.screenshot_path
                 .clone()
+                // The path is recorded before the capture, which may have failed.
+                .filter(|path| path.exists())
                 .or_else(|| game.image.image().map(Path::to_owned)),
         );
         self.screenshot.set_should_draw();
@@ -210,6 +212,14 @@ impl RecentsCarousel {
 
     pub fn save(&self) -> RecentsCarouselState {
         RecentsCarouselState { selected: 0 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proof_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "games": self.games.iter().map(|game| &game.path).collect::<Vec<_>>(),
+            "selected": self.games.get(self.selected).map(|game| &game.path),
+        })
     }
 
     fn navigate_up(&mut self) -> Result<()> {
@@ -402,6 +412,35 @@ mod name_refresh_tests {
         assert_eq!(carousel.game_name.text(), "");
         assert!(serde_json::to_value(&carousel.screenshot).unwrap()["path"].is_null());
         assert!(carousel.dirty);
+    }
+
+    #[test]
+    fn carousel_shows_the_save_picture_and_falls_back_to_the_cover() {
+        let fixture = crate::entry::directory::list_tests::Fixture::new();
+        let (save, cover) = (fixture.0.path.join("save.png"), fixture.0.path.join("cover.png"));
+        std::fs::write(&save, b"save").unwrap();
+        std::fs::write(&cover, b"cover").unwrap();
+        let path = fixture.0.path.join("Recent.gb");
+        std::fs::write(&path, b"rom").unwrap();
+        let mut game = Game::new(path.clone());
+        game.image = LazyImage::Found(cover.clone());
+        let database = Database::in_memory().unwrap();
+        database.increment_play_count(&game.into()).unwrap();
+        let mut map = type_map::TypeMap::new();
+        let mut styles = Stylesheet::new();
+        styles.load_fonts().unwrap();
+        map.insert(styles);
+        map.insert(Locale::new("en-US"));
+        map.insert(database.clone());
+        map.insert(common::geom::Size::new(640, 480));
+        let res = Resources::new(map);
+        let lost = fixture.0.path.join("lost.png");
+        for (recorded, shown) in [(None, &cover), (Some(&save), &save), (Some(&lost), &cover)] {
+            database.update_screenshot_path(&path, recorded.map(|path| path.as_path())).unwrap();
+            let carousel = RecentsCarousel::new(Rect::new(0, 54, 640, 376), res.clone(),
+                RecentsCarouselState::default()).unwrap();
+            assert_eq!(serde_json::to_value(&carousel.screenshot).unwrap()["path"], shown.to_str().unwrap());
+        }
     }
 
     #[test]

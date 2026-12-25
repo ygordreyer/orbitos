@@ -892,6 +892,13 @@ where
         // self.title.set_text(self.title());
     }
 
+    pub(crate) fn open_switcher(&mut self) -> Result<()> {
+        let rect = self.views.0.bounding_box(&self.res.get::<Stylesheet>());
+        self.views.0 = Recents::switcher(rect, self.res.clone())?;
+        self.tab_change(0);
+        Ok(())
+    }
+
     fn refresh_recents(&mut self) {
         let revision = self.res.get::<common::database::Database>().revision();
         if self.recents_database_revision == revision {
@@ -2461,6 +2468,66 @@ mod recents_refresh_tests {
         app.next();
         app.prev();
         assert_eq!(load_work::take().sql, 0);
+    }
+
+    fn carousel_state(app: &TestApp) -> serde_json::Value {
+        let Recents::Carousel(carousel) = &app.views.0 else { panic!("expected the picture carousel") };
+        carousel.proof_state()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orbit_fixture)]
+    async fn switcher_preselects_the_previous_game_and_a_resumes_it() {
+        for carousel in [false, true] {
+            let (fixture, mut app, database) = fixture(carousel, RecentsSort::MostPlayed);
+            let mut consoles = ConsoleMapper::new();
+            consoles.load_config().unwrap();
+            app.res.insert(consoles);
+            let games: Vec<_> = ["Oldest", "Previous", "Just left"].iter()
+                .map(|name| fixture.0.path.join(format!("GB/{name}.gb"))).collect();
+            std::fs::create_dir_all(games[0].parent().unwrap()).unwrap();
+            for path in &games {
+                std::fs::write(path, b"rom").unwrap();
+                database.increment_play_count(&Game::new(path.clone()).into()).unwrap();
+            }
+            app.open_switcher().unwrap();
+            assert_eq!(app.selected, 0);
+            assert_eq!(carousel_state(&app)["games"][0], games[2].to_str().unwrap());
+            assert_eq!(carousel_state(&app)["selected"], games[1].to_str().unwrap());
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+            app.handle_key_event(KeyEvent::Pressed(Key::A), tx, &mut VecDeque::new()).await.unwrap();
+            let Ok(Command::Exec(command)) = rx.try_recv() else { panic!("A must launch") };
+            assert_eq!(command.get_args().last().unwrap(), games[1].as_os_str());
+            assert!(!command.get_program().to_string_lossy().contains("without_savestate"));
+            let info = common::game_info::GameInfo::read().unwrap().unwrap();
+            assert_eq!(info.path, games[1]);
+            common::game_info::GameInfo::delete().unwrap();
+
+            // The swap makes the launched game the latest, so the next switch swaps back.
+            app.open_switcher().unwrap();
+            assert_eq!(carousel_state(&app)["selected"], games[2].to_str().unwrap());
+
+            // The next ordinary start is the Recents style the player chose, on its first game.
+            let saved = serde_json::from_value(serde_json::to_value(app.views.0.save()).unwrap()).unwrap();
+            app.views.0 = Recents::load_or_new(app.rect, app.res.clone(), Some(saved)).unwrap();
+            if carousel {
+                assert_eq!(carousel_state(&app)["selected"], games[1].to_str().unwrap());
+            } else {
+                assert_eq!(selected_recent(&app), Some(games[1].clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn switcher_preselects_the_only_recent_game_and_survives_an_empty_history() {
+        let (fixture, mut app, database) = fixture(false, RecentsSort::LastPlayed);
+        let game = fixture.0.path.join("Game 00000.chd");
+        app.open_switcher().unwrap();
+        assert_eq!(carousel_state(&app)["selected"], game.to_str().unwrap());
+        database.reset_game(&game).unwrap();
+        app.open_switcher().unwrap();
+        assert!(carousel_state(&app)["selected"].is_null());
     }
 }
 

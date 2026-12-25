@@ -102,6 +102,7 @@ $(DIST_DIR)/RetroArch/retroarch: $(RETROARCH)/bin/retroarch_miyoo354
 	cp "$(RETROARCH)/bin/retroarch_miyoo354" "$(DIST_DIR)/RetroArch/retroarch"
 
 $(RETROARCH)/bin/retroarch_miyoo354:
+	cp third-party/retroarch-show-msg-replaces.patch "$(RETROARCH)/patches/20000_orbitos_show_msg_replaces.patch"
 	docker run --rm -v /$(ROOT_DIR)/$(RETROARCH):/root/workspace $(TOOLCHAIN) bash -c "source /root/.bashrc; make all; chown -R \$$(stat -c '%u:%g' /root/workspace) /root/workspace"
 
 $(DIST_DIR)/.allium/bin/dufs:

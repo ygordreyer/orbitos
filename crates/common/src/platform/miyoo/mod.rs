@@ -1,3 +1,4 @@
+mod axp;
 mod battery;
 mod evdev;
 mod framebuffer;
@@ -18,6 +19,7 @@ use log::warn;
 
 use crate::battery::Battery;
 use crate::display::settings::DisplaySettings;
+use crate::platform::BootSource;
 use crate::platform::KeyEvent;
 use crate::platform::Platform;
 use crate::platform::miyoo::evdev::EvdevKeys;
@@ -90,17 +92,35 @@ impl Platform for MiyooPlatform {
     fn shutdown(&self) -> Result<()> {
         #[cfg(unix)]
         {
+            let power_off = match self.model {
+                MiyooDeviceModel::Miyoo283 => "reboot",
+                MiyooDeviceModel::Miyoo285 | MiyooDeviceModel::Miyoo354 => "poweroff",
+            };
             std::process::Command::new("sync").spawn()?.wait()?;
-            match self.model {
-                MiyooDeviceModel::Miyoo283 => {
-                    let _ = std::process::Command::new("reboot").exec();
-                }
-                MiyooDeviceModel::Miyoo285 | MiyooDeviceModel::Miyoo354 => {
-                    let _ = std::process::Command::new("poweroff").exec();
+            // Runs from memory, in place of the daemon: it takes the card away from everything else.
+            let script = "/tmp/clean-shutdown.sh";
+            if std::fs::write(script, include_str!("clean-shutdown.sh")).is_ok() {
+                let _ = std::process::Command::new("/bin/sh").args([script, power_off]).exec();
+            }
+            let _ = std::process::Command::new(power_off).exec();
+        }
+        Ok(())
+    }
+
+    fn boot_source(&self) -> BootSource {
+        match self.model {
+            MiyooDeviceModel::Miyoo283 => BootSource::Unknown,
+            MiyooDeviceModel::Miyoo285 | MiyooDeviceModel::Miyoo354 => {
+                match axp::powered_on_by_charger() {
+                    Ok(true) => BootSource::Charger,
+                    Ok(false) => BootSource::PowerButton,
+                    Err(e) => {
+                        warn!("failed to read boot source: {e:#}");
+                        BootSource::Unknown
+                    }
                 }
             }
         }
-        Ok(())
     }
 
     fn suspend(&self) -> Result<Self::SuspendContext> {

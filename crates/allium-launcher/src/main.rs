@@ -42,6 +42,11 @@ async fn main() -> Result<()> {
 
     let platform = DefaultPlatform::new()?;
     let mut app = AlliumLauncher::new(platform)?;
+    if std::env::args().any(|arg| arg == common::constants::LAUNCHER_SWITCHER_ARG)
+        && let Err(error) = app.open_switcher()
+    {
+        log::warn!("Game switcher unavailable: {error:#}");
+    }
     let result = app.run_event_loop().await;
     #[cfg(feature = "miyoo")]
     common::platform::cpu_tuning::restore_input_boost();

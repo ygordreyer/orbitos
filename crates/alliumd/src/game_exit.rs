@@ -67,6 +67,8 @@ pub enum ExitStep {
 pub struct ExitRequests {
     count: u32,
     last: Option<Instant>,
+    /// The launcher that follows the game opens on the game switcher.
+    pub to_switcher: bool,
 }
 
 impl ExitRequests {

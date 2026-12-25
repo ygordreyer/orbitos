@@ -126,6 +126,13 @@ impl Recents {
         }
     }
 
+    /// The game switcher is always the picture carousel, whatever style Recents uses. It starts on
+    /// the game played before the one just left, so A swaps straight back.
+    pub fn switcher(rect: Rect, res: Resources) -> Result<Self> {
+        let state = RecentsCarouselState { selected: 1 };
+        Ok(Self::Carousel(Box::new(RecentsCarousel::new(rect, res, state)?)))
+    }
+
     pub(crate) fn release_theme_art(&mut self) {
         if let Self::List(list) = self { list.release_theme_art(); }
     }
