@@ -53,6 +53,10 @@ struct Game {
 impl Game {
     fn running(has_menu: bool) -> Self {
         GameInfo { name: "Game".into(), has_menu, ..Default::default() }.save().unwrap();
+        Self::new()
+    }
+
+    fn new() -> Self {
         let (tx, menu_rx) = mpsc::channel();
         let (_done, done_rx) = tokio::sync::mpsc::unbounded_channel();
         let daemon = AlliumD {
@@ -67,6 +71,7 @@ impl Game {
             exit_requests: ExitRequests::default(),
             is_terminating: false,
             state: AlliumDState::new(),
+            saves: StateSaves::default(),
             locale: Locale::new("en-US"),
             power_settings: PowerSettings::default(),
             power_key: PowerKey::default(),
@@ -90,6 +95,27 @@ impl Game {
     fn is_alive(&mut self) -> bool {
         self.daemon.main.try_wait().unwrap().is_none()
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn muted_volume_and_brightness_survive_restart_without_quit() {
+    let path = std::env::temp_dir().join(format!("controls-{}.json", std::process::id()));
+    let mut game = Game::new();
+    game.daemon.state.volume = 1;
+    game.press(Key::VolDown).await;
+    game.release(Key::VolDown).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    game.press(Key::Menu).await;
+    game.press(Key::Down).await;
+    let early = tokio::time::timeout(Duration::from_millis(1500), game.daemon.saves.due());
+    assert!(early.await.is_err());
+    game.daemon.saves.due().await;
+    game.daemon.saves.start(&game.daemon.state, &path);
+    game.daemon.saves.finish().await;
+    drop(game);
+    let state = AlliumDState::load_from(&path).unwrap();
+    assert_eq!((state.volume, state.brightness), (0, 45));
+    fs::remove_file(path).unwrap();
 }
 
 fn launcher_args(to_switcher: bool) -> Vec<String> {

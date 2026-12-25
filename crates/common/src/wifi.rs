@@ -101,6 +101,19 @@ impl WiFiSettings {
     pub async fn init_sequenced(&self) -> Result<()> {
         if self.wifi {
             wifi_on()?;
+        }
+        self.init_services().await
+    }
+
+    #[cfg(not(feature = "miyoo"))]
+    pub async fn init_services(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Start the configured services after the radio was requested at boot.
+    #[cfg(feature = "miyoo")]
+    pub async fn init_services(&self) -> Result<()> {
+        if self.wifi {
             telnet_off()?;
             sequence_ssh(
                 || run_ssh_script("ssh-off.sh"),
@@ -760,7 +773,7 @@ fn proc_route_uses_wlan0(table: &str) -> bool {
 }
 
 #[cfg(all(feature = "miyoo", target_os = "linux"))]
-fn interface_ip_address() -> std::io::Result<Option<std::net::Ipv4Addr>> {
+pub fn interface_ip_address() -> std::io::Result<Option<std::net::Ipv4Addr>> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     // OwnedFd closes the datagram socket on every return path. No traffic is sent.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
@@ -798,8 +811,8 @@ fn missing_interface_or_error() -> std::io::Result<Option<std::net::Ipv4Addr>> {
     }
 }
 
-#[cfg(all(feature = "miyoo", not(target_os = "linux")))]
-fn interface_ip_address() -> std::io::Result<Option<std::net::Ipv4Addr>> {
+#[cfg(not(all(feature = "miyoo", target_os = "linux")))]
+pub fn interface_ip_address() -> std::io::Result<Option<std::net::Ipv4Addr>> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
