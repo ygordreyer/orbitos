@@ -305,6 +305,7 @@ pub struct AlliumD<P: Platform> {
     exit_requests: ExitRequests,
     is_terminating: bool,
     state: AlliumDState,
+    saves: StateSaves,
     locale: Locale,
     power_settings: PowerSettings,
     power_key: PowerKey,
@@ -321,9 +322,13 @@ impl AlliumDState {
     }
 
     pub fn load() -> Result<AlliumDState> {
-        if ALLIUMD_STATE.exists() {
+        Self::load_from(&ALLIUMD_STATE)
+    }
+
+    fn load_from(path: &Path) -> Result<Self> {
+        if path.exists() {
             debug!("found state, loading from file");
-            if let Ok(json) = fs::read_to_string(ALLIUMD_STATE.as_path())
+            if let Ok(json) = fs::read_to_string(path)
                 && let Ok(this) = serde_json::from_str::<AlliumDState>(&json)
             {
                 if Utc::now() < this.time {
@@ -347,15 +352,104 @@ impl AlliumDState {
                 return Ok(this);
             }
             warn!("failed to read state file, removing");
-            fs::remove_file(ALLIUMD_STATE.as_path())?;
+            fs::remove_file(path)?;
         }
         Ok(Self::new())
     }
 
-    fn save(&self) -> Result<()> {
-        let json = serde_json::to_string(self).unwrap();
-        File::create(ALLIUMD_STATE.as_path())?.write_all(json.as_bytes())?;
+    fn save(mut self, path: &Path) -> Result<()> {
+        // The saved time is a lower bound for the clock on the next boot.
+        self.time = Utc::now();
+        let temp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec(&self)?;
+        let mut file = File::create(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temp, path)?;
+        #[cfg(target_os = "linux")]
+        File::open(path.parent().context("missing state directory")?)?.sync_all()?;
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct StateSaves {
+    deadline: Option<tokio::time::Instant>,
+    writer: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl StateSaves {
+    fn changed(&mut self) {
+        self.deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+    }
+
+    // A cancelled select branch must keep the handle. Shutdown and the next
+    // snapshot both wait for this rename before publishing newer settings.
+    async fn finish(&mut self) {
+        if let Some(writer) = &mut self.writer {
+            if let Err(error) = writer.await.map_err(anyhow::Error::from).and_then(|r| r) {
+                error!("failed to save daemon state: {error:#}");
+            }
+            self.writer = None;
+        }
+    }
+
+    async fn due(&mut self) {
+        self.finish().await;
+        sleep_until_wake(self.deadline).await;
+    }
+
+    fn start(&mut self, state: &AlliumDState, path: &Path) {
+        self.deadline = None;
+        let snapshot = state.clone();
+        let path = path.to_owned();
+        self.writer = Some(tokio::task::spawn_blocking(move || snapshot.save(&path)));
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use tokio::time::{Duration, Instant, advance, timeout};
+
+    #[tokio::test(start_paused = true)]
+    async fn one_save_per_burst() {
+        let mut saves = StateSaves::default();
+        let start = Instant::now();
+        saves.changed();
+        advance(Duration::from_millis(1500)).await;
+        saves.changed();
+        assert!(timeout(Duration::from_secs(1), saves.due()).await.is_err());
+        saves.due().await;
+        assert_eq!(start.elapsed(), Duration::from_millis(3500));
+        let path = std::env::temp_dir().join(format!("burst-{}.json", std::process::id()));
+        saves.start(&AlliumDState::new(), &path);
+        saves.finish().await;
+        assert!(timeout(Duration::from_secs(3), saves.due()).await.is_err());
+        saves.changed();
+        saves.due().await;
+        assert_eq!(start.elapsed(), Duration::from_millis(8500));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn interrupted_temp_preserves_the_previous_snapshot() {
+        let path = std::env::temp_dir().join(format!("state-{}.json", std::process::id()));
+        let state = AlliumDState { volume: 6, brightness: 70, ..AlliumDState::new() };
+        state.save(&path).unwrap();
+        fs::write(path.with_extension("tmp"), b"{").unwrap();
+        let mut restored = AlliumDState::load_from(&path).unwrap();
+        assert_eq!((restored.volume, restored.brightness), (6, 70));
+        restored.volume = 0;
+        restored.time = Utc::now() - chrono::Duration::days(1);
+        let before = Utc::now();
+        restored.save(&path).unwrap();
+        let saved = AlliumDState::load_from(&path).unwrap();
+        assert_eq!(saved.volume, 0);
+        assert!(saved.time >= before);
+        assert!(!path.with_extension("tmp").exists());
+        fs::remove_file(path).unwrap();
     }
 }
 
@@ -380,10 +474,10 @@ fn launcher_command(to_switcher: bool) -> Command {
 }
 
 #[cfg_attr(not(feature = "miyoo"), allow(unused_variables))]
-async fn spawn_main(to_switcher: bool) -> Result<Child> {
+fn spawn_main(to_switcher: bool, resume: Option<GameInfo>) -> Result<Child> {
     common::timezone::load_saved_timezone();
     #[cfg(feature = "miyoo")]
-    return Ok(match GameInfo::load()? {
+    return Ok(match resume {
         Some(mut game_info) => {
             debug!("found game info, resuming game");
             game_info.start_time = Utc::now();
@@ -470,8 +564,16 @@ impl AlliumD<DefaultPlatform> {
         info!("loading display settings");
         platform.set_display_settings(&mut DisplaySettings::load()?)?;
 
-        let main = spawn_main(false).await?;
         let locale = Locale::new(&LocaleSettings::load()?.lang);
+        let resume = if cfg!(feature = "miyoo") {
+            GameInfo::load()?
+        } else {
+            None
+        };
+        let early_wifi =
+            crate::achievements::before_resume(resume.as_ref(), &locale, &mut platform, &mut keys)
+                .await;
+        let main = spawn_main(false, resume)?;
 
         // One load per process: font data is Arc'd, so clones share it
         let styles = Stylesheet::load()?;
@@ -499,6 +601,16 @@ impl AlliumD<DefaultPlatform> {
 
         platform.daemon();
 
+        if DefaultPlatform::has_wifi() {
+            let result = match early_wifi {
+                Some(settings) => settings.init_services().await,
+                None => WiFiSettings::load()?.init_sequenced().await,
+            };
+            if let Err(error) = result {
+                error!("WiFi/SSH startup failed; keeping daemon supervision active: {error:#}");
+            }
+        }
+
         Ok(AlliumD {
             platform,
             main,
@@ -511,6 +623,7 @@ impl AlliumD<DefaultPlatform> {
             exit_requests: ExitRequests::default(),
             is_terminating: false,
             state,
+            saves: StateSaves::default(),
             locale,
             power_settings,
             power_key: PowerKey::default(),
@@ -520,13 +633,6 @@ impl AlliumD<DefaultPlatform> {
 
     pub async fn run_event_loop(&mut self) -> Result<()> {
         info!("hello from Allium {}", *ALLIUM_VERSION);
-
-        if DefaultPlatform::has_wifi() {
-            info!("wifi detected, loading wifi settings");
-            if let Err(error) = WiFiSettings::load()?.init_sequenced().await {
-                error!("WiFi/SSH startup failed; keeping daemon supervision active: {error:#}");
-            }
-        }
 
         info!("starting event loop");
         #[cfg(unix)]
@@ -563,6 +669,7 @@ impl AlliumD<DefaultPlatform> {
                     t => std::time::Duration::new(t as u64 * 60, 0),
                 };
                 tokio::select! {
+                    _ = self.saves.due() => self.saves.start(&self.state, &ALLIUMD_STATE),
                     _ = battery_interval.tick() => battery_monitor.request(),
                     Some(reading) = battery_monitor.readings.recv() => {
                         latest_battery = reading;
@@ -632,7 +739,7 @@ impl AlliumD<DefaultPlatform> {
                             info!("main process terminated, recording play time");
                             self.update_play_time()?;
                             GameInfo::delete()?;
-                            self.main = spawn_main(to_switcher).await?;
+                            self.main = spawn_main(to_switcher, None)?;
                         }
                     }
                     _ = sigint.recv() => self.handle_quit().await?,
@@ -644,6 +751,7 @@ impl AlliumD<DefaultPlatform> {
         #[cfg(not(unix))]
         loop {
             tokio::select! {
+                _ = self.saves.due() => self.saves.start(&self.state, &ALLIUMD_STATE),
                 key_event = self.platform.poll() => {
                     self.handle_key_event(key_event).await?;
                 }
@@ -968,6 +1076,10 @@ impl AlliumD<DefaultPlatform> {
         let ctx = self.platform.suspend()?;
         signal(&self.main, Signal::SIGSTOP)?;
 
+        if self.saves.deadline.take().is_some() {
+            self.saves.finish().await;
+            self.saves.start(&self.state, &ALLIUMD_STATE);
+        }
         let deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
         if !wait_for_wake(deadline, async || self.platform.poll().await).await {
             info!("idle timeout, shutting down");
@@ -993,8 +1105,9 @@ impl AlliumD<DefaultPlatform> {
         debug!("terminating, saving state");
 
         self.hide_osd();
-        self.state.time = Utc::now();
-        self.state.save()?;
+        self.saves.deadline = None;
+        self.saves.finish().await;
+        self.state.clone().save(&ALLIUMD_STATE)?;
 
         if self.is_ingame() {
             self.update_play_time()?;
@@ -1091,7 +1204,11 @@ impl AlliumD<DefaultPlatform> {
 
     async fn add_volume(&mut self, add: i32) -> Result<()> {
         info!("adding volume: {}", add);
+        let previous = self.state.volume;
         self.state.volume = (self.state.volume + add).clamp(0, MAX_VOLUME);
+        if self.state.volume != previous {
+            self.saves.changed();
+        }
         // Draw first: set_volume spawns myctl, which costs tens of ms on this SoC
         self.show_osd(
             OsdKind::Volume,
@@ -1105,8 +1222,12 @@ impl AlliumD<DefaultPlatform> {
 
     async fn add_brightness(&mut self, add: i8) -> Result<()> {
         info!("adding brightness: {}", add);
+        let previous = self.state.brightness;
         self.state.brightness =
             (self.state.brightness as i8 + add).clamp(0, MAX_BRIGHTNESS as i8) as u8;
+        if self.state.brightness != previous {
+            self.saves.changed();
+        }
         // Draw first, matching add_volume, so the two paths behave the same
         self.show_osd(
             OsdKind::Brightness,

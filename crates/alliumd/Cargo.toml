@@ -31,5 +31,6 @@ path = "../common"
 path = "../allium-menu"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 async-trait.workspace = true
 tiny-skia.workspace = true
