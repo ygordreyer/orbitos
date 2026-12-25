@@ -159,6 +159,22 @@ class Update(unittest.TestCase):
         (self.work / "missing").rename(saved)
         self.run_card("goback", "demo", FREE_KB="200000")
 
+    def test_goback_retry_after_failed_backup(self):
+        self.emulator()
+        self.run_card("apply", self.archive)
+        self.run_card("boot")
+        self.run_card("confirm")
+        live = contents(self.root, [CORE, SAVE, STATE])
+        cp = self.bin / "cp"
+        cp.write_text('#!/bin/sh\n%s "$@"\ncase "$*" in *journal/copy*) exit 1 ;; esac\n' % shutil.which("cp"))
+        cp.chmod(0o755)
+        self.run_card("goback", "demo", fail=True)
+        self.assertFalse((self.root / ".orbitos-update/demo/journal/copy").exists())
+        self.assertEqual(contents(self.root, [CORE, SAVE, STATE]), live)
+        cp.unlink()
+        self.run_card("goback", "demo")
+        self.assertEqual((self.root / CORE).read_bytes(), b"old core")
+
     def test_goback_df(self):
         self.run_card("apply", self.archive)
         self.run_card("boot")
@@ -214,7 +230,9 @@ reboot() { exit 42; }
         for cut in ["extraction", "backup"]:
             keep = set(slot.iterdir())
             populate(base, {"download.zip": b"partial", ".unpack/manifest": b"manifest",
-                            "other/preparing/paths": b"paths", "other/new/" + CORE: b"stage"})
+                            "other/preparing/paths": b"paths", "other/new/" + CORE: b"stage",
+                            "other/old/" + CORE: b"old", "other/restored/paths": b"paths",
+                            "demo/preparing/paths": b"paths", "demo/new/" + CORE: b"stage"})
             if cut == "backup":
                 populate(base / "other/preparing", {"old/" + CORE: b"backup", "copy/" + SAVE: b"copy"})
             self.run_card("boot")

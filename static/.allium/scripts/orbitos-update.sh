@@ -196,8 +196,8 @@ rollback() {
         if snapshot "$reserve" "$1"; then
             printf '%s\n' "${snapshot##*/}" | tee "$journal/rollback" >/dev/null
         else
-            [ "$1" = boot ] || die "Not enough free space for save backup"
             rm -rf "$journal/copy"
+            [ "$1" = boot ] || die "Not enough free space for save backup"
         fi
     fi
     sync
@@ -372,10 +372,9 @@ case "$1" in
             [ -L "$base/.unpack" ] || rm -rf "$base/.unpack"
             for slot in "$base"/*; do
                 [ -d "$slot" ] && [ ! -L "$slot" ] || continue
-                [ -L "$slot/preparing" ] || rm -rf "$slot/preparing"
-                if [ ! -e "$slot/journal" ] && [ ! -L "$slot/new" ]; then
-                    rm -rf "$slot/new"
-                fi
+                rm -rf "$slot/preparing" "$slot/new"
+                # Without a journal nothing owns the old files any more.
+                [ -e "$slot/journal" ] || rm -rf "$slot/old" "$slot/restored"
             done
         fi
         for journal in "$base"/*/journal; do
