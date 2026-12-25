@@ -339,11 +339,11 @@ impl View for RecentsCarousel {
         _bubble: &mut VecDeque<Command>,
     ) -> Result<bool> {
         match event {
-            KeyEvent::Pressed(Key::Up) | KeyEvent::Autorepeat(Key::Up) => {
+            KeyEvent::Pressed(Key::Up | Key::Left) | KeyEvent::Autorepeat(Key::Up | Key::Left) => {
                 self.navigate_up()?;
                 Ok(true)
             }
-            KeyEvent::Pressed(Key::Down) | KeyEvent::Autorepeat(Key::Down) => {
+            KeyEvent::Pressed(Key::Down | Key::Right) | KeyEvent::Autorepeat(Key::Down | Key::Right) => {
                 self.navigate_down()?;
                 Ok(true)
             }

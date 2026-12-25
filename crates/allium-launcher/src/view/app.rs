@@ -911,7 +911,7 @@ where
     }
 
     fn root_tab_navigation_ready(&self) -> bool {
-        crate::theme_adapter::active(&self.res)
+        (crate::theme_adapter::active(&self.res) || matches!(&self.views.0, Recents::Carousel(_)))
             && self.search_results.is_none()
             && !self.search_view.is_active()
             && match self.selected {
@@ -2473,6 +2473,38 @@ mod recents_refresh_tests {
     fn carousel_state(app: &TestApp) -> serde_json::Value {
         let Recents::Carousel(carousel) = &app.views.0 else { panic!("expected the picture carousel") };
         carousel.proof_state()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orbit_fixture)]
+    async fn carousel_arrows_move_games_and_shoulders_switch_tabs() {
+        let (fixture, mut app, database) = fixture(true, RecentsSort::LastPlayed);
+        fixture.games(2, &database);
+        let second = fixture.0.path.join("Game 00001.chd");
+        database.increment_play_count(&Game::new(second).into()).unwrap();
+        app.prev();
+        let games = carousel_state(&app)["games"].clone();
+        assert_eq!(games.as_array().unwrap().len(), 2);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        for (event, tab, index) in [
+            (KeyEvent::Pressed(Key::Up), 0, 0),
+            (KeyEvent::Pressed(Key::Right), 0, 1),
+            (KeyEvent::Pressed(Key::Left), 0, 0),
+            (KeyEvent::Pressed(Key::Down), 0, 1),
+            (KeyEvent::Autorepeat(Key::Left), 0, 0),
+            (KeyEvent::Autorepeat(Key::Right), 0, 1),
+            (KeyEvent::Pressed(Key::Up), 0, 0),
+            (KeyEvent::Pressed(Key::R), 1, 0),
+            (KeyEvent::Pressed(Key::L), 0, 0),
+        ] {
+            assert!(
+                app.handle_key_event(event, tx.clone(), &mut VecDeque::new())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(app.selected, tab);
+            assert_eq!(carousel_state(&app)["selected"], games[index]);
+        }
     }
 
     #[tokio::test]
