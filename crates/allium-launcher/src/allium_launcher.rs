@@ -755,6 +755,7 @@ impl AlliumLauncher<DefaultPlatform> {
                 #[cfg(feature = "miyoo")]
                 let exec_error = {
                     use std::os::unix::process::CommandExt;
+                    crate::ota::confirm_before_exec();
                     common::platform::cpu_tuning::set(common::platform::cpu_tuning::Workload::Game);
                     common::perf_trace::lifecycle(common::perf_trace::IMMINENT_EXEC);
                     let error = cmd.exec();

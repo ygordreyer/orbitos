@@ -1733,6 +1733,9 @@ where
         for child in self.children_mut() {
             child.update(dt);
         }
+        if self.selected == 3 && self.views.3.update_changed() {
+            self.theme_dirty = true;
+        }
         let after = self.status_bar.theme_inputs();
         if (
             before.clock,

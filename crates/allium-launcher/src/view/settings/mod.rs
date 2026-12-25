@@ -44,6 +44,10 @@ pub struct ChildState {
 }
 
 trait SettingsChild: View {
+    fn update_changed(&mut self) -> bool {
+        false
+    }
+
     fn clear_theme(&mut self) -> Result<()> {
         Ok(())
     }
@@ -75,6 +79,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub(crate) fn update_changed(&mut self) -> bool {
+        self.child.as_mut().is_some_and(|child| child.update_changed())
+    }
+
     pub(crate) fn root_tab_navigation_ready(&self) -> bool {
         self.child.is_none()
     }
@@ -87,8 +95,8 @@ impl Settings {
 
         let has_wifi = DefaultPlatform::has_wifi();
         let mut labels = Vec::with_capacity(8);
+        labels.push(locale.t("settings-system-update-menu"));
         if has_wifi {
-            labels.push(locale.t("settings-system-update-menu"));
             labels.push(locale.t("settings-wifi"));
         }
         labels.push(locale.t("settings-clock"));
@@ -114,9 +122,9 @@ impl Settings {
 
         let child: Option<Box<dyn SettingsChild>> = if let Some(child) = state.child {
             let mut selected = state.selected;
-            if !has_wifi {
-                selected += 2;
-            };
+            if !has_wifi && selected > 0 {
+                selected += 1;
+            }
             match selected {
                 0 => Some(Box::new(SystemUpdate::new(rect, res.clone(), Some(child)))),
                 1 => Some(Box::new(Wifi::new(rect, res.clone(), Some(child)))),
@@ -188,9 +196,9 @@ impl Settings {
         let count = crate::theme_adapter::capacity(handle, screen, Binding::SettingsRows);
         self.list.set_visible_count_override(Some(count))?;
         let locale = self.res.get::<Locale>();
-        let mut keys = vec![];
+        let mut keys = vec!["settings-system-update-menu"];
         if self.has_wifi {
-            keys.extend(["settings-system-update-menu", "settings-wifi"]);
+            keys.push("settings-wifi");
         }
         keys.extend([
             "settings-clock",
@@ -241,9 +249,9 @@ impl Settings {
 
     async fn select_entry(&mut self, _commands: Sender<Command>) -> Result<()> {
         let mut selected = self.list.selected();
-        if !self.has_wifi {
-            selected += 2
-        };
+        if !self.has_wifi && selected > 0 {
+            selected += 1;
+        }
         match selected {
             0 => {
                 self.child = Some(Box::new(SystemUpdate::new(
@@ -436,7 +444,9 @@ fn page_models(
             Hint { button: "B".into(), label: locale.t("button-cancel") },
         ]);
     } else {
-        if editable {
+        if title_key == "settings-system-update-menu" {
+            input.hints.push(Hint { button: "A".into(), label: locale.t("button-select") });
+        } else if editable {
             input.hints.push(Hint { button: "A".into(), label: locale.t("button-edit") });
         }
         input.hints.push(Hint { button: "B".into(), label: locale.t("button-back") });

@@ -3,6 +3,11 @@ export ROOT="/mnt/SDCARD"
 export LD_LIBRARY_PATH="/lib:/config/lib:/customer/lib:$ROOT/miyoo:$ROOT/.tmp_update/lib"
 export PATH="$ROOT/.tmp_update/bin:$PATH"
 
+# Recover before loading any replaceable code, including startup scripts.
+if [ -f "$ROOT/.allium/scripts/orbitos-update.sh" ]; then
+    ROOT="$ROOT" /bin/sh "$ROOT/.allium/scripts/orbitos-update.sh" boot || echo "Update recovery failed" >&2
+fi
+
 # init backlight
 echo 0 >/sys/class/pwm/pwmchip0/export
 echo 800 >/sys/class/pwm/pwmchip0/pwm0/period
@@ -17,11 +22,6 @@ sleep 0.25
 if [ -f $ROOT/.allium/state/timezone ]; then
     export TZ
     TZ="$(cat $ROOT/.allium/state/timezone)"
-fi
-
-# check for OTA update
-if [ -f "$ROOT/allium-ota.zip" ]; then
-    "$ROOT/.allium/scripts/ota-update.sh"
 fi
 
 # perform model-specific logic

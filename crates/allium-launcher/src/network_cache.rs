@@ -474,10 +474,15 @@ impl CacheLock {
         Ok(Self { _file: file })
     }
 }
-struct ExclusiveFile {
+pub(crate) struct ExclusiveFile {
     file: AnchoredFile,
 }
 impl ExclusiveFile {
+    pub(crate) fn stay_awake(path: &Path, card: &Path) -> Result<Option<Self>> {
+        use std::os::unix::fs::MetadataExt;
+        Self::acquire(path, true, std::fs::metadata(card)?.dev())
+    }
+
     fn acquire(path: &Path, optional_existing: bool, reserve_device: u64) -> Result<Option<Self>> {
         let parent = path
             .parent()

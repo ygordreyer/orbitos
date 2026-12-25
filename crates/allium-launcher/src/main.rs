@@ -47,6 +47,8 @@ async fn main() -> Result<()> {
     {
         log::warn!("Game switcher unavailable: {error:#}");
     }
+    #[cfg(feature = "miyoo")]
+    ota::confirm_after_healthy_start();
     let result = app.run_event_loop().await;
     #[cfg(feature = "miyoo")]
     common::platform::cpu_tuning::restore_input_boost();

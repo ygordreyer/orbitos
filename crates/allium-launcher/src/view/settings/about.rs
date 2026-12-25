@@ -23,7 +23,7 @@ pub struct About {
 fn identity_rows(locale: &Locale) -> Vec<(String, String)> {
     [
         ("settings-about-product", product::NAME.to_owned()),
-        ("settings-about-version", product::VERSION.to_owned()),
+        ("settings-about-version", crate::ota::installed()),
         ("settings-about-build", product::BUILD_ID.to_owned()),
         (
             "settings-system-model-name",
@@ -239,7 +239,7 @@ mod identity_tests {
                 .collect::<Vec<_>>(),
             [
                 product::NAME,
-                product::VERSION,
+                &crate::ota::installed(),
                 product::BUILD_ID,
                 "Mock",
                 product::UPDATE_CHANNEL,

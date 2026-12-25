@@ -61,13 +61,43 @@ A prebuilt OrbitOS package is not published yet. The [`v0.1.0-alpha` release](ht
 
 ### Upgrade OrbitOS
 
-Back up the same directories before each upgrade, then overlay the five software directories listed above from the new OrbitOS package. Keep the backup until the new installation has been checked on the device.
+The first installation needs both the recovery script and its boot hook from the base image. Open Settings > System Update, choose Stable or Beta, then select Check for updates. Select an update to read its notes. A confirms installation and restart. B cancels. Charge to 30% or connect power. Leave three times the download size plus 100 MB free, with room for save backups.
 
-System Update is **manual-only**. The retained update backend still points at upstream Allium releases, not OrbitOS. It is not an OrbitOS update channel. The boot updater also retains support for a manually supplied `allium-ota.zip`.
+The launcher confirms the update when you open a game or app, or after 30 seconds in the launcher. Restarting again before confirmation restores the previous program files. System Update shows Last update undone with the package and versions until the next confirmed install. After confirmation, Go back restores the previous version. The device stays awake during download, installation and Go back.
 
-### Roll back
+Emulator updates back up shared in-game saves and the listed state folders before installing and before going back. In-game saves always stay live. Compatible states stay in place. If the catalog sets `states_compatible` to false, the installer sets old states aside. If installation stops before completion, recovery returns them. Going back sets newer states aside and restores old states only for games whose in-game save has not changed or been created since installation.
 
-Rollback is manual. There is no rollback target or packaged rollback tool. With the device powered off, restore the previous `.allium` and `.tmp_update`, plus the matching backed-up `Apps`, `RetroArch` and `Themes`. Restore the pre-upgrade database/state and any other replaced files from the backup. Replacing only the launcher does not undo database migrations. Compatibility of an upgraded database with older binaries is not established.
+Leave room for both backups. Go back stops if the new backup will not fit. After a failed start with too little space, recovery restores the program files and leaves live states in place. Backups are under `.orbitos-update/<core>/saves-<date>`. Each confirmed emulator install keeps the two latest backups for that core. Keep a card backup for a full restore, including any database migrations.
+
+### Publish an update
+
+Run on a host with Python 3.9 or later. Each command builds a reproducible zip, runs the card installer against a temporary directory and prints the archive checksum.
+
+```sh
+scripts/make-update.sh os dist 1.2.0 orbitos-update.zip
+scripts/make-update.sh emulator demo_libretro.so 2.0.0 demo.zip
+```
+
+Use a dedicated, reviewed build directory. The publisher includes only paths accepted by the installer. Attach `orbitos-update.zip` to a semantic version release in `ygordreyer/orbitos`. Mark beta builds as prereleases. The launcher checks the file length and GitHub asset digest before passing the archive to the installer.
+
+On the fixed `emulators` release attach each core zip and an `emulators.json` array. Each core entry looks like this. Use the full lowercase SHA-256 of the uncompressed core. The first install of an unversioned core shows its short hash until a version is known.
+
+```json
+[{
+  "core": "demo",
+  "name": "Demo",
+  "version": "2.0.0",
+  "sha256": "<64 hex digits>",
+  "asset": "demo.zip",
+  "states_compatible": false,
+  "state_dirs": ["Demo"],
+  "license": "MIT",
+  "source_url": "https://example.org/demo",
+  "notes": "Old states will be set aside."
+}]
+```
+
+Each archive has a tab-separated `manifest.tsv`. Its first row is `1`, `os` or `emulator`, `orbitos` or the core identifier, and the version. Remaining rows contain a lowercase SHA-256 digest and a card-relative path. Members live under `files/`. Run `python3 scripts/test-update.py sh` and `python3 scripts/test-update.py dash` to exercise installation and recovery on temporary cards.
 
 ## Build and development
 

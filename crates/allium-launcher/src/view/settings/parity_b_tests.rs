@@ -55,10 +55,11 @@ async fn parity_b_settings_pages_and_edit_previews() {
             }
             if *name == "system" {
                 let values: Vec<_> = input.rows[&Binding::SettingsRows].iter().map(|row| row.value.as_str()).collect();
-                assert!(values.contains(&common::product::VERSION));
-                assert!(values.contains(&"Manual updates"));
+                assert!(values.contains(&crate::ota::installed().as_str()));
+                assert!(values.contains(&"Stable"));
+                assert!(input.rows[&Binding::SettingsRows].iter().any(|r| r.label == "Check for updates"));
                 assert!(!values.iter().any(|value| value.contains("Checking")));
-                assert!(!input.hints.iter().any(|hint| hint.button == "A"));
+                assert!(input.hints.iter().any(|hint| hint.button == "A"));
             }
             assert!(!input.rows[&Binding::SettingsRows].is_empty());
             assert!(
@@ -172,8 +173,8 @@ fn polish_capture_settings() {
         for (name, key, rows) in [
             ("date-time", "settings-clock", vec![("Date & Time", "2026-10-18 13:04"), ("Timezone", "UTC-3")]),
             ("language", "settings-language", vec![("Language", "English (United States)")]),
-            ("about", "settings-about", vec![("Product", "OrbitOS"), ("Version", common::product::VERSION), ("Build", common::product::BUILD_ID), ("Model Name", "Miyoo Mini+ (MY354)")]),
-            ("system-update", "settings-system-update-menu", vec![("Version", common::product::VERSION), ("System Update", "Manual updates")]),
+            ("about", "settings-about", vec![("Product", "OrbitOS"), ("Version", "0.0.0"), ("Build", common::product::BUILD_ID), ("Model Name", "Miyoo Mini+ (MY354)")]),
+            ("system-update", "settings-system-update-menu", vec![("Version", "0.0.0"), ("Channel", "Stable"), ("Check for updates", "Press A")]),
         ] {
             let mut input = common::theme::frame::FrameInputs::new(ScreenId::SettingsPage);
             input.text.insert(Binding::Title, locale.t(key));

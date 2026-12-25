@@ -1,22 +1,31 @@
+#[cfg(any(feature = "miyoo", test))]
+use crate::network_cache::ExclusiveFile;
 use anyhow::{Context, Result};
 use common::constants::{ALLIUM_SD_ROOT, ALLIUM_UPDATE_SETTINGS};
+use common::{
+    battery::Battery,
+    platform::{DefaultPlatform, Platform},
+};
 use const_hex::ToHexExt;
 use log::{debug, info, warn};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::UnboundedSender;
 
-const GITHUB_REPOSITORY: &str = "goweiwen/Allium";
-const RELEASE_FILE: &str = "allium-armv7-unknown-linux-gnueabihf.zip";
-const USER_AGENT: &str = "Allium-OTA-Updater";
+const GITHUB_REPOSITORY: &str = "ygordreyer/orbitos";
+const RELEASE_FILE: &str = "orbitos-update.zip";
+const USER_AGENT: &str = "OrbitOS-Updater";
 
 static UPDATE_FILE_PATH: LazyLock<PathBuf> =
-    LazyLock::new(|| ALLIUM_SD_ROOT.join("allium-ota.zip"));
+    LazyLock::new(|| ALLIUM_SD_ROOT.join(".orbitos-update/download.zip"));
 
 /// The device has no system certificate store, so the Mozilla root set is compiled in instead of
 /// going through reqwest's platform verifier.
@@ -41,6 +50,10 @@ fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .tls_backend_preconfigured(TLS_CONFIG.clone())
+        .https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(600))
         .build()
         .context("Failed to build HTTP client")
 }
@@ -50,7 +63,7 @@ fn client() -> Result<reqwest::Client> {
 pub enum UpdateChannel {
     #[default]
     Stable,
-    Nightly,
+    Beta,
 }
 
 /// Update settings that are persisted to disk
@@ -74,6 +87,7 @@ impl UpdateSettings {
     }
 
     pub fn save(&self) -> Result<()> {
+        fs::create_dir_all(ALLIUM_UPDATE_SETTINGS.parent().unwrap())?;
         let file = File::create(ALLIUM_UPDATE_SETTINGS.as_path())?;
         serde_json::to_writer(file, &self)?;
         Ok(())
@@ -86,6 +100,10 @@ pub struct GitHubRelease {
     pub assets: Vec<GitHubAsset>,
     #[serde(default)]
     pub prerelease: bool,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,158 +112,8 @@ pub struct GitHubAsset {
     pub browser_download_url: String,
     #[serde(default)]
     pub digest: Option<String>,
-}
-
-/// GitHub API response for git reference (tag)
-#[derive(Debug, Clone, Deserialize)]
-struct GitRef {
-    object: GitObject,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct GitObject {
-    sha: String,
-    #[serde(rename = "type")]
-    object_type: String,
-}
-
-/// GitHub API response for tag object (annotated tags)
-#[derive(Debug, Clone, Deserialize)]
-struct GitTag {
-    object: GitTagObject,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct GitTagObject {
-    sha: String,
-}
-
-/// Check if an update is available for the given channel
-/// Returns the GitHubRelease if an update is available
-pub async fn check_for_update(channel: UpdateChannel) -> Result<Option<GitHubRelease>> {
-    let current_version = tokio::task::spawn_blocking(|| common::constants::ALLIUM_VERSION.clone())
-        .await
-        .context("Version storage worker failed")?;
-    info!("Current version: {}", current_version);
-
-    let release = match channel {
-        UpdateChannel::Stable => get_latest_stable_release().await?,
-        UpdateChannel::Nightly => get_latest_nightly_release().await?,
-    };
-    let latest_version = get_release_version(&release).await;
-    info!("Latest version: {}", latest_version);
-
-    if current_version != latest_version {
-        Ok(Some(release))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Get the version string for a release (fetches commit hash for nightly/prerelease)
-pub async fn get_release_version(release: &GitHubRelease) -> String {
-    if release.prerelease {
-        // For nightly, use "nightly-<commit-hash>"
-        if let Ok(commit_sha) = get_tag_commit_sha(&release.tag_name).await {
-            let short_hash = if commit_sha.len() >= 7 {
-                &commit_sha[..7]
-            } else {
-                &commit_sha
-            };
-            return format!("nightly-{}", short_hash);
-        }
-        "nightly".to_string()
-    } else {
-        release.tag_name.clone()
-    }
-}
-
-/// Get the latest stable release from GitHub
-async fn get_latest_stable_release() -> Result<GitHubRelease> {
-    let url = format!(
-        "https://api.github.com/repos/{}/releases/latest",
-        GITHUB_REPOSITORY
-    );
-
-    let client = client()?;
-
-    let release: GitHubRelease = client
-        .get(&url)
-        .send()
-        .await
-        .context("Failed to fetch latest release")?
-        .json()
-        .await
-        .context("Failed to parse release JSON")?;
-
-    Ok(release)
-}
-
-/// Get the latest nightly (prerelease) from GitHub
-async fn get_latest_nightly_release() -> Result<GitHubRelease> {
-    let url = format!(
-        "https://api.github.com/repos/{}/releases",
-        GITHUB_REPOSITORY
-    );
-
-    let client = client()?;
-
-    let releases: Vec<GitHubRelease> = client
-        .get(&url)
-        .query(&[("per_page", "20")])
-        .send()
-        .await
-        .context("Failed to fetch releases")?
-        .json()
-        .await
-        .context("Failed to parse releases JSON")?;
-
-    // Find the first prerelease (they're returned in date order, newest first)
-    releases
-        .into_iter()
-        .find(|r| r.prerelease)
-        .context("No nightly release found")
-}
-
-/// Fetch the commit SHA for a given tag
-async fn get_tag_commit_sha(tag_name: &str) -> Result<String> {
-    let client = client()?;
-
-    let url = format!(
-        "https://api.github.com/repos/{}/git/ref/tags/{}",
-        GITHUB_REPOSITORY, tag_name
-    );
-
-    let git_ref: GitRef = client
-        .get(&url)
-        .send()
-        .await
-        .context("Failed to fetch tag reference")?
-        .json()
-        .await
-        .context("Failed to parse tag reference JSON")?;
-
-    if git_ref.object.object_type == "tag" {
-        // Annotated tag: we need to resolve to get the commit SHA
-        let tag_url = format!(
-            "https://api.github.com/repos/{}/git/tags/{}",
-            GITHUB_REPOSITORY, git_ref.object.sha
-        );
-
-        let git_tag: GitTag = client
-            .get(&tag_url)
-            .send()
-            .await
-            .context("Failed to fetch tag object")?
-            .json()
-            .await
-            .context("Failed to parse tag object JSON")?;
-
-        Ok(git_tag.object.sha)
-    } else {
-        // Lightweight tag: points directly to commit
-        Ok(git_ref.object.sha)
-    }
+    #[serde(default)]
+    pub size: u64,
 }
 
 /// Download progress information
@@ -265,12 +133,462 @@ impl DownloadProgress {
     }
 }
 
-/// Download event - either progress or completion/error
-#[derive(Debug, Clone)]
-pub enum DownloadEvent {
+#[derive(Clone, Debug, Deserialize)]
+pub struct Emulator {
+    pub core: String,
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+    pub asset: String,
+    #[serde(default = "compatible")]
+    pub states_compatible: bool,
+    pub state_dirs: Vec<String>,
+    pub license: String,
+    pub source_url: String,
+    pub notes: String,
+}
+
+fn compatible() -> bool {
+    true
+}
+
+impl Emulator {
+    pub(crate) fn configure(&self, cmd: &mut Command) {
+        cmd.env("CORE_SHA", &self.sha256)
+            .env("STATE_DIRS", self.state_dirs.join("\n"))
+            .env("STATES_COMPATIBLE", if self.states_compatible { "1" } else { "0" });
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Offer {
+    pub name: String,
+    pub installed: String,
+    pub current: bool,
+    pub version: String,
+    pub notes: String,
+    pub asset: GitHubAsset,
+    pub emulator: Option<Emulator>,
+}
+
+impl Offer {
+    pub fn id(&self) -> &str {
+        self.emulator.as_ref().map_or("orbitos", |e| &e.core)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Catalog {
+    pub os: Option<Box<Offer>>,
+    pub cores: Vec<Offer>,
+    pub catalog_error: bool,
+}
+
+pub enum Event {
     Progress(DownloadProgress),
-    Completed,
+    Installing,
+    Checked(Catalog),
+    Restarting,
     Error(String),
+}
+
+fn version(s: &str) -> Option<Version> {
+    Version::parse(s.trim().trim_start_matches('v')).ok()
+}
+
+pub fn installed() -> String {
+    fs::read_to_string(ALLIUM_SD_ROOT.join(".allium/version.txt"))
+        .ok()
+        .filter(|s| version(s).is_some())
+        .map(|s| s.trim().to_owned())
+        // Development builds have no release number; offer them every release.
+        .unwrap_or_else(|| "0.0.0".to_owned())
+}
+
+pub fn emulator_history() -> Vec<(String, String)> {
+    let mut result = Vec::new();
+    if let Ok(entries) = fs::read_dir(ALLIUM_SD_ROOT.join(".orbitos-update")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.eq_ignore_ascii_case("orbitos")
+                && let Some(v) = previous(&name)
+            {
+                result.push((name, v));
+            }
+        }
+    }
+    result.sort();
+    result
+}
+
+pub fn undone() -> Option<String> {
+    let notice = fs::read_to_string(ALLIUM_SD_ROOT.join(".orbitos-update/undone")).ok()?;
+    let mut fields = notice.split_whitespace();
+    Some(format!(
+        "{} {} to {}",
+        fields.next()?,
+        fields.next()?,
+        fields.next()?
+    ))
+}
+
+pub fn previous(name: &str) -> Option<String> {
+    let dir = ALLIUM_SD_ROOT
+        .join(".orbitos-update")
+        .join(name)
+        .join("journal");
+    if !dir.join("confirmed").is_dir() {
+        return None;
+    }
+    Some(
+        fs::read_to_string(dir.join("previous"))
+            .ok()?
+            .trim()
+            .to_owned(),
+    )
+}
+
+fn newest<'a>(
+    releases: &'a [GitHubRelease],
+    current: &str,
+    channel: UpdateChannel,
+) -> Option<&'a GitHubRelease> {
+    let current = version(current)?;
+    releases
+        .iter()
+        .filter_map(|r| {
+            let candidate = version(&r.tag_name)?;
+            if r.draft
+                || (channel == UpdateChannel::Stable && (r.prerelease || !candidate.pre.is_empty()))
+                || !candidate.cmp_precedence(&current).is_gt()
+            {
+                return None;
+            }
+            Some((candidate, r))
+        })
+        .max_by(|a, b| a.0.cmp_precedence(&b.0))
+        .map(|(_, r)| r)
+}
+
+fn asset<'a>(release: &'a GitHubRelease, name: &str) -> Result<&'a GitHubAsset> {
+    release
+        .assets
+        .iter()
+        .find(|a| a.name == name)
+        .context("Missing release file")
+}
+
+async fn releases(path: &str) -> Result<reqwest::Response> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPOSITORY}/releases{path}");
+    client()?
+        .get(url)
+        .send()
+        .await
+        .context("Check Wi-Fi and try again")?
+        .error_for_status()
+        .context("Release service unavailable")
+}
+
+fn verify(hash: &str, digest: &str, downloaded: u64, size: u64) -> Result<()> {
+    anyhow::ensure!(downloaded == size && size > 0, "Incomplete download");
+    anyhow::ensure!(
+        digest.strip_prefix("sha256:") == Some(hash),
+        "Damaged download"
+    );
+    Ok(())
+}
+
+fn core_offer(mut entry: Emulator, release: &GitHubRelease) -> Result<Option<Offer>> {
+    for dir in &mut entry.state_dirs {
+        if !dir.contains('/') && !dir.is_empty() {
+            *dir = format!("Saves/CurrentProfile/states/{dir}");
+        }
+    }
+    anyhow::ensure!(
+        !entry.core.is_empty()
+            && entry
+                .core
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            && !entry.core.eq_ignore_ascii_case("orbitos")
+            // Without a list the installer would set aside every emulator's states.
+            && (entry.states_compatible || !entry.state_dirs.is_empty())
+            && entry
+                .state_dirs
+                .iter()
+                .all(|dir| dir.starts_with("Saves/CurrentProfile/states/")
+                    && !dir.contains(['\r', '\n'])
+                    && !dir.contains("..")),
+        "Invalid emulator entry"
+    );
+    let path = ALLIUM_SD_ROOT
+        .join("RetroArch/.retroarch/cores")
+        .join(format!("{}_libretro.so", entry.core));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut hash = Sha256::new();
+    let mut file = File::open(path)?;
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        let len = file.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        hash.update(&buffer[..len]);
+    }
+    let digest: String = hash.finalize().encode_hex();
+    let current = digest == entry.sha256;
+    anyhow::ensure!(
+        entry.sha256.len() == 64 && entry.sha256.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Invalid core checksum"
+    );
+    let journal = ALLIUM_SD_ROOT
+        .join(".orbitos-update")
+        .join(&entry.core)
+        .join("journal");
+    let installed = if current {
+        entry.version.clone()
+    } else {
+        fs::read_to_string(journal.join("version"))
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_else(|_| format!("#{}", &digest[..8]))
+    };
+    Ok(Some(Offer {
+        name: entry.name.clone(),
+        installed,
+        current,
+        version: entry.version.clone(),
+        notes: entry.notes.clone(),
+        asset: asset(release, &entry.asset)?.clone(),
+        emulator: Some(entry),
+    }))
+}
+
+async fn emulators() -> Result<Vec<Offer>> {
+    let release: GitHubRelease = releases("/tags/emulators").await?.json().await?;
+    let index = asset(&release, "emulators.json")?;
+    anyhow::ensure!(index.size <= 1024 * 1024, "Emulator list too large");
+    let bytes = client()?
+        .get(&index.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    verify(
+        &Sha256::digest(&bytes).encode_hex(),
+        index.digest.as_deref().unwrap_or_default(),
+        bytes.len() as u64,
+        index.size,
+    )?;
+    let entries: Vec<Emulator> = serde_json::from_slice(&bytes)?;
+    let mut seen = std::collections::HashSet::new();
+    anyhow::ensure!(
+        entries
+            .iter()
+            .all(|entry| seen.insert(entry.core.to_ascii_lowercase())),
+        "Duplicate emulator identifier"
+    );
+    tokio::task::spawn_blocking(move || {
+        entries
+            .into_iter()
+            .filter_map(|entry| core_offer(entry, &release).transpose())
+            .collect()
+    })
+    .await?
+}
+
+pub async fn check(channel: UpdateChannel, current: String) -> Result<Catalog> {
+    let list: Vec<GitHubRelease> = releases("?per_page=100")
+        .await?
+        .json()
+        .await
+        .context("Invalid release list")?;
+    let os = if let Some(release) = newest(&list, &current, channel) {
+        Some(Box::new(Offer {
+            name: common::product::NAME.to_owned(),
+            installed: current,
+            current: false,
+            version: release.tag_name.clone(),
+            notes: release.body.clone().unwrap_or_default(),
+            asset: asset(release, RELEASE_FILE)?.clone(),
+            emulator: None,
+        }))
+    } else {
+        None
+    };
+    let cores = emulators().await;
+    if let Err(error) = &cores {
+        warn!("Emulator catalog: {error:#}");
+    }
+    Ok(Catalog {
+        os,
+        catalog_error: cores.is_err(),
+        cores: cores.unwrap_or_default(),
+    })
+}
+
+fn preflight(percent: i32, charging: bool, size: u64, available: u64) -> Result<()> {
+    anyhow::ensure!(charging || percent >= 30, "Charge battery to 30%");
+    anyhow::ensure!(
+        available >= size.saturating_mul(3).saturating_add(100 * 1024 * 1024),
+        "Not enough free space"
+    );
+    Ok(())
+}
+
+fn power() -> Result<(i32, bool)> {
+    DefaultPlatform::new()?
+        .battery()?
+        .sample()?
+        .context("Cannot read battery")
+}
+
+fn check_card(size: u64) -> Result<()> {
+    let (percent, charging) = power()?;
+    let output = Command::new("df")
+        .arg("-Pk")
+        .arg(&*ALLIUM_SD_ROOT)
+        .output()?;
+    let free = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .last()
+        .and_then(|s| s.split_whitespace().nth(3))
+        .and_then(|s| s.parse::<u64>().ok())
+        .context("Cannot read card space")?;
+    preflight(percent, charging, size, free.saturating_mul(1024))?;
+    let work = UPDATE_FILE_PATH.parent().unwrap();
+    anyhow::ensure!(!work.is_symlink(), "Invalid update directory");
+    fs::create_dir_all(work)?;
+    if UPDATE_FILE_PATH.exists() {
+        fs::remove_file(&*UPDATE_FILE_PATH)?;
+    }
+    Ok(())
+}
+
+fn installer() -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg(ALLIUM_SD_ROOT.join(".allium/scripts/orbitos-update.sh"))
+        .env("ROOT", &*ALLIUM_SD_ROOT);
+    cmd
+}
+
+fn change(offer: Option<&Offer>, name: &str, installed: &str) -> Result<()> {
+    let (percent, charging) = power()?;
+    preflight(percent, charging, 0, u64::MAX)?;
+    let mut cmd = installer();
+    cmd.env("BATTERY", percent.to_string())
+        .env("CHARGING", if charging { "1" } else { "0" });
+    if let Some(offer) = offer {
+        let kind = if let Some(core) = &offer.emulator {
+            core.configure(&mut cmd);
+            "emulator"
+        } else {
+            "os"
+        };
+        cmd.arg("apply")
+            .arg(&*UPDATE_FILE_PATH)
+            .env("INSTALLED_VERSION", installed)
+            .env(
+                "EXPECTED",
+                format!("{kind}:{name}:{}", offer.version.trim_start_matches('v')),
+            );
+    } else {
+        cmd.args(["goback", name]);
+    }
+    let result = cmd.output().context("Cannot start installer")?;
+    if !result.status.success() {
+        let err = String::from_utf8_lossy(&result.stderr);
+        anyhow::bail!("{}", err.lines().last().unwrap_or("Install failed"));
+    }
+    Ok(())
+}
+
+pub async fn install(offer: Offer, tx: &UnboundedSender<Event>) -> Result<()> {
+    #[cfg(feature = "miyoo")]
+    let awake = ExclusiveFile::stay_awake("/tmp/stay_awake".as_ref(), &ALLIUM_SD_ROOT)?;
+    let size = offer.asset.size;
+    tokio::task::spawn_blocking(move || check_card(size)).await??;
+    let result = download_update_with_progress(&offer.asset, tx).await;
+    if result.is_ok() {
+        let _ = tx.send(Event::Installing);
+    }
+    tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "miyoo")]
+        let _awake = awake;
+        let applied = result.and_then(|_| change(Some(&offer), offer.id(), &offer.installed));
+        let _ = fs::remove_file(&*UPDATE_FILE_PATH);
+        applied
+    })
+    .await??;
+    Ok(())
+}
+
+pub async fn go_back(name: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "miyoo")]
+        let _awake = ExclusiveFile::stay_awake("/tmp/stay_awake".as_ref(), &ALLIUM_SD_ROOT)?;
+        change(None, &name, "")
+    })
+    .await??;
+    Ok(())
+}
+
+#[cfg(any(feature = "miyoo", test))]
+const CONFIRM_SECONDS: u64 = 30;
+
+#[cfg(any(feature = "miyoo", test))]
+fn confirm_pending(base: &std::path::Path, cmd: &mut Command) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let journal = entry.path().join("journal");
+        if journal.join("tried").is_dir()
+            && !journal.join("confirmed").is_dir()
+            && !journal.join("restoring").is_dir()
+        {
+            match cmd.arg("confirm").status() {
+                Ok(status) if status.success() => {}
+                result => warn!("Update confirmation failed: {result:?}"),
+            }
+            break;
+        }
+    }
+}
+
+#[cfg(feature = "miyoo")]
+pub fn confirm_before_exec() {
+    confirm_pending(UPDATE_FILE_PATH.parent().unwrap(), &mut installer());
+}
+
+#[cfg(feature = "miyoo")]
+pub fn confirm_after_healthy_start() {
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(CONFIRM_SECONDS)).await;
+        let _ = tokio::task::spawn_blocking(confirm_before_exec).await;
+    });
+}
+
+#[cfg(feature = "miyoo")]
+pub fn restart() -> Result<()> {
+    // Run from memory so the card can be remounted read-only.
+    let script = "/tmp/clean-shutdown.sh";
+    fs::write(
+        script,
+        include_str!("../../common/src/platform/miyoo/clean-shutdown.sh"),
+    )?;
+    use std::os::unix::process::CommandExt;
+    Err(Command::new("/bin/sh")
+        .args([script, "reboot"])
+        .exec()
+        .into())
+}
+
+#[cfg(not(feature = "miyoo"))]
+pub fn restart() -> Result<()> {
+    anyhow::bail!("Restart to finish update")
 }
 
 enum StorageMessage {
@@ -313,150 +631,76 @@ where
     (tx, task)
 }
 
-/// Download a release to /mnt/SDCARD/allium-ota.zip, reporting the progress to event_tx
-pub async fn download_update_with_progress(
-    release: &GitHubRelease,
-    event_tx: Option<mpsc::UnboundedSender<DownloadEvent>>,
+async fn download_update_with_progress(
+    asset: &GitHubAsset,
+    event_tx: &UnboundedSender<Event>,
 ) -> Result<()> {
-    // Check if there's enough space (need 300MB)
-    #[cfg(feature = "miyoo")]
-    {
-        let output = tokio::task::spawn_blocking(|| {
-            std::process::Command::new("df")
-                .args(["-m", "/mnt/SDCARD"])
-                .output()
-        })
-        .await
-        .context("Disk space worker failed")?
-        .context("Failed to check disk space")?;
-
-        let output_str = String::from_utf8_lossy(&output.stdout);
-        let available_space: i32 = output_str
-            .lines()
-            .nth(1)
-            .and_then(|line| line.split_whitespace().nth(3))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        if available_space < 300 {
-            anyhow::bail!(
-                "Insufficient disk space. Need 300MB, have {}MB",
-                available_space
-            );
-        }
-    }
-
-    info!("Downloading update version {}", release.tag_name);
-
-    // Find the asset with the expected filename
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == RELEASE_FILE)
-        .context(format!("Asset '{}' not found in release", RELEASE_FILE))?;
-
     let expected_hash = asset
         .digest
         .as_ref()
         .and_then(|d| d.strip_prefix("sha256:"))
-        .context("SHA256 digest not found for release asset")?;
+        .context("Missing release checksum")?;
+    anyhow::ensure!(expected_hash.len() == 64, "Invalid release checksum");
 
     info!("Downloading from: {}", asset.browser_download_url);
     let mut response = client()?
         .get(&asset.browser_download_url)
         .send()
         .await
-        .context("Failed to download update")?;
+        .context("Check Wi-Fi and try again")?;
 
     if !response.status().is_success() {
         anyhow::bail!("Failed to download update: HTTP {}", response.status());
     }
 
     // Get content length for progress reporting
-    let total_size = response.content_length().unwrap_or(0);
+    let total_size = asset.size;
+    if let Some(size) = response.content_length() {
+        anyhow::ensure!(size == total_size, "Incomplete download");
+    }
     let mut downloaded: u64 = 0;
 
     // Create file and hasher
     info!("Writing update to {}", UPDATE_FILE_PATH.display());
     let (storage_tx, storage_task) =
-        spawn_storage_writer(|| File::create(&*UPDATE_FILE_PATH).map(BufWriter::new));
+        spawn_storage_writer(|| File::create_new(&*UPDATE_FILE_PATH).map(BufWriter::new));
 
-    // Stream download to file while calculating hash
-    let mut last_progress_update = Instant::now();
-    while let Some(chunk) = response.chunk().await.context("Failed to read chunk")? {
-        if storage_tx
-            .send(StorageMessage::Chunk(chunk.to_vec()))
-            .await
-            .is_err()
-        {
-            storage_task
+    // Join the writer even on a failed read. The next attempt must never race
+    // a delayed create or flush from an earlier download.
+    let transfer = async {
+        let mut last_progress = Instant::now();
+        while let Some(chunk) = response.chunk().await.context("Download interrupted")? {
+            downloaded += chunk.len() as u64;
+            anyhow::ensure!(downloaded <= total_size, "Incorrect download size");
+            storage_tx
+                .send(StorageMessage::Chunk(chunk.to_vec()))
                 .await
-                .context("Update storage worker failed")??;
-            anyhow::bail!("Update storage worker stopped early");
-        }
-
-        downloaded += chunk.len() as u64;
-
-        // Send progress update at most once per second
-        if let Some(ref tx) = event_tx {
-            let now = Instant::now();
-            if now.duration_since(last_progress_update).as_secs() >= 1 {
-                last_progress_update = now;
-                info!(
-                    "Downloaded {}% ({}/{} bytes)",
-                    downloaded
-                        .saturating_mul(100)
-                        .checked_div(total_size)
-                        .unwrap_or(0),
-                    downloaded,
-                    total_size
-                );
-                let _ = tx.send(DownloadEvent::Progress(DownloadProgress {
+                .map_err(|_| anyhow::anyhow!("Card write failed"))?;
+            if last_progress.elapsed().as_secs() >= 1 || downloaded == total_size {
+                last_progress = Instant::now();
+                let _ = event_tx.send(Event::Progress(DownloadProgress {
                     downloaded,
                     total: total_size,
                 }));
             }
         }
+        Ok::<(), anyhow::Error>(())
     }
-
-    // Send final progress update
-    if let Some(ref tx) = event_tx {
-        let _ = tx.send(DownloadEvent::Progress(DownloadProgress {
-            downloaded,
-            total: total_size,
-        }));
-    }
-
-    // Always join the worker to preserve its filesystem error if its receiver closed.
+    .await;
     let _ = storage_tx.send(StorageMessage::Finish).await;
     let calculated_hash = storage_task
         .await
         .context("Update storage worker failed")??;
+    transfer?;
 
     info!("Verifying SHA256 checksum...");
 
-    if calculated_hash != expected_hash {
-        // Delete the file if verification fails
-        let _ = tokio::task::spawn_blocking(|| fs::remove_file(&*UPDATE_FILE_PATH)).await;
-        let error_msg = format!(
-            "SHA256 checksum mismatch!\nExpected: {}\nCalculated: {}",
-            expected_hash, calculated_hash
-        );
-        if let Some(ref tx) = event_tx {
-            let _ = tx.send(DownloadEvent::Error(error_msg.clone()));
-        }
-        anyhow::bail!(error_msg);
-    }
-
-    info!("Update downloaded successfully");
-    if let Some(ref tx) = event_tx {
-        let _ = tx.send(DownloadEvent::Completed);
-    }
-    Ok(())
-}
-
-pub fn update_file_exists() -> bool {
-    UPDATE_FILE_PATH.exists()
+    verify(
+        &calculated_hash,
+        asset.digest.as_deref().unwrap_or_default(),
+        downloaded,
+        total_size,
+    )
 }
 
 #[cfg(test)]
@@ -595,131 +839,80 @@ mod tests {
         assert!(task.await.unwrap().is_err());
         assert!(dropped_rx.await.unwrap());
     }
+}
+#[cfg(test)]
+mod offline_tests {
+    use super::*;
 
-    fn make_stable_release(tag: &str) -> GitHubRelease {
-        GitHubRelease {
-            tag_name: tag.to_string(),
-            assets: vec![],
-            prerelease: false,
+    #[test]
+    fn confirm_only_tried_updates_before_exec() {
+        assert_eq!(CONFIRM_SECONDS, 30);
+        let base = std::env::temp_dir().join(format!("ota-confirm-{}", std::process::id()));
+        let journal = base.join("demo/journal");
+        fs::create_dir_all(journal.join("pending")).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo confirmed >> calls; exit 1"])
+            .current_dir(&base);
+        confirm_pending(&base, &mut cmd);
+        assert!(!base.join("calls").exists());
+        fs::create_dir(journal.join("tried")).unwrap();
+        confirm_pending(&base, &mut cmd);
+        fs::create_dir(journal.join("confirmed")).unwrap();
+        confirm_pending(&base, &mut cmd);
+        assert_eq!(fs::read_to_string(base.join("calls")).unwrap(), "confirmed\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn awake_guard_respects_an_existing_owner() {
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ota-awake-{}", std::process::id()));
+        {
+            let _guard = ExclusiveFile::stay_awake(&path, path.parent().unwrap()).unwrap();
+            assert!(path.is_file());
         }
+        assert!(!path.exists());
+        fs::write(&path, "owner").unwrap();
+        drop(ExclusiveFile::stay_awake(&path, path.parent().unwrap()).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "owner");
+        fs::remove_file(path).unwrap();
     }
 
-    #[tokio::test]
-    async fn test_get_release_version_stable() {
-        let release = make_stable_release("v0.29.0");
-        let version = get_release_version(&release).await;
-        assert_eq!(version, "v0.29.0");
-    }
-
-    #[tokio::test]
-    async fn test_stable_version_format_matches_semver() {
-        let release = make_stable_release("v1.2.3");
-        let version = get_release_version(&release).await;
-        // Should match semver format: vX.Y.Z
-        assert!(
-            version.starts_with('v'),
-            "Version should start with 'v': {}",
-            version
-        );
-        let version = version.trim_start_matches('v').to_string();
-        let parts: Vec<&str> = version.split('.').collect();
-        assert_eq!(parts.len(), 3);
-        assert!(parts[0].parse::<u32>().is_ok());
-        assert!(parts[1].parse::<u32>().is_ok());
-        assert!(parts[2].parse::<u32>().is_ok());
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires network access
-    async fn test_check_for_update_stable() {
-        let result = check_for_update(UpdateChannel::Stable).await;
-        assert!(result.is_ok(), "Failed to check for update: {:?}", result);
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires network access
-    async fn test_check_for_update_nightly() {
-        let result = check_for_update(UpdateChannel::Nightly).await;
-        assert!(result.is_ok(), "Failed to check for update: {:?}", result);
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires network access
-    async fn test_stable_release_version_format() {
-        let release = get_latest_stable_release()
-            .await
-            .expect("Failed to get stable release");
-
-        let version = get_release_version(&release).await;
-        println!("Stable version: {}", version);
-
-        // Stable should not have a dash (no commit hash)
-        assert!(
-            version.starts_with('v'),
-            "Stable version should start with 'v': {}",
-            version
-        );
-
-        // Should be semver format
-        let parts: Vec<&str> = version.split('.').collect();
+    #[test]
+    fn release_order_and_channels() {
+        let releases: Vec<GitHubRelease> = serde_json::from_str(
+            r#"[
+            {"tag_name":"v1.9.0","assets":[]},
+            {"tag_name":"v1.10.0-beta.2","prerelease":true,"assets":[]},
+            {"tag_name":"v1.10.0-beta.10","prerelease":true,"assets":[]},
+            {"tag_name":"emulators","assets":[]}
+        ]"#,
+        )
+        .unwrap();
+        assert!(newest(&releases, "1.9.0", UpdateChannel::Stable).is_none());
+        assert!(newest(&releases, "1.11.0", UpdateChannel::Beta).is_none());
         assert_eq!(
-            parts.len(),
-            3,
-            "Version should have 3 parts (semver): {}",
-            version
+            newest(&releases, "1.9.0", UpdateChannel::Beta)
+                .unwrap()
+                .tag_name,
+            "v1.10.0-beta.10"
+        );
+        assert_eq!(
+            newest(&releases, "1.8.0", UpdateChannel::Stable)
+                .unwrap()
+                .tag_name,
+            "v1.9.0"
         );
     }
 
-    #[tokio::test]
-    #[ignore] // Requires network access
-    async fn test_nightly_release_version_format() {
-        let release = get_latest_nightly_release()
-            .await
-            .expect("Failed to get nightly release");
-
-        let version = get_release_version(&release).await;
-        println!("Nightly version: {}", version);
-
-        // Nightly should have format: nightly-HHHHHHH
-        assert!(
-            version.starts_with("nightly"),
-            "Nightly version should start with 'nightly-': {}",
-            version
-        );
-
-        let parts: Vec<&str> = version.split('-').collect();
-        assert_eq!(
-            parts.len(),
-            2,
-            "Nightly version should have base and hash: {}",
-            version
-        );
-
-        // Commit hash should be 7 characters
-        assert_eq!(
-            parts[1].len(),
-            7,
-            "Commit hash should be 7 characters: {}",
-            parts[1]
-        );
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires network access
-    async fn test_get_latest_stable_release() {
-        let result = get_latest_stable_release().await;
-        assert!(result.is_ok(), "Failed to get latest release: {:?}", result);
-
-        let release = result.unwrap();
-        assert!(!release.tag_name.is_empty(), "Tag name should not be empty");
-        assert!(!release.assets.is_empty(), "Assets should not be empty");
-
-        // Check if the expected asset exists
-        let asset = release.assets.iter().find(|a| a.name == RELEASE_FILE);
-        assert!(asset.is_some());
-
-        // Check if SHA256 digest exists
-        let asset = asset.unwrap();
-        assert!(asset.digest.as_ref().unwrap().starts_with("sha256:"));
+    #[test]
+    fn offline_integrity_and_limits() {
+        assert!(verify("deadbeef", "sha256:abc", 5, 5).is_err());
+        assert!(verify("abc", "sha256:abc", 4, 5).is_err());
+        assert!(preflight(29, false, 100, u64::MAX).is_err());
+        assert!(preflight(30, false, 100, 100 * 1024 * 1024 + 299).is_err());
+        assert!(preflight(1, true, 100, 100 * 1024 * 1024 + 300).is_ok());
     }
 }
