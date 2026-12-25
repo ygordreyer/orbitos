@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.0-alpha (2026-12-25)
+
+Tested on Miyoo Mini Plus only.
+
+- Update OrbitOS and its emulators over Wi-Fi from Settings > System Update, with Go back. A version that does not start is undone at the next power-on. In-game saves are never written back.
+- Hold Menu to leave a game with its state saved. One click on the power button sleeps.
+- Game switcher with Menu and Select. Left, right, up and down move through the games.
+- Volume and brightness text follows fast presses without a queue.
+- Holding power saves, unmounts the card and switches off.
+- SSH and the other network services start reliably at boot.
+- Multi-disc games start again, and downloads keep 1 GiB free on the card.
+- System Update and About show the OrbitOS version instead of the inherited Allium one.
+- A game that resumes at power-on waits up to 12 seconds for Wi-Fi when achievements are on, so they count. Any button skips the wait.
+- Volume and brightness are saved two seconds after each change and survive a power cut.
+- The Big Picture theme uses slate blue borders instead of green.
+
 ## v0.1.0-alpha (2026-10-19)
 
 First OrbitOS alpha, based on Allium `316d9eb` by goweiwen and contributors. Verified only on Miyoo Mini Plus. Package version and About channel strings remain inherited as `1.0.2` and `stable`.

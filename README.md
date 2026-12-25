@@ -44,7 +44,7 @@ See [themes](docs/themes.md), [media](docs/media.md), [network library](docs/net
 
 ## Installation
 
-A prebuilt OrbitOS package is not published yet. The [`v0.1.0-alpha` release](https://github.com/ygordreyer/orbitos/releases) carries the source only. Build the package as described in [development](docs/development.md). An upstream Allium archive installs upstream Allium, not OrbitOS.
+A full OrbitOS package for a new card is not published yet. The [releases](https://github.com/ygordreyer/orbitos/releases) from v0.2.0-alpha on only update a card that already runs OrbitOS. Build the full package as described in [development](docs/development.md). An upstream Allium archive installs upstream Allium, not OrbitOS.
 
 ### Fresh SD card
 
